@@ -1,12 +1,25 @@
+import asyncio
+import logging
+
 from google import genai
 from google.genai import types
 
 from config import Config
 
 
+logger = logging.getLogger("BloomyAI")
+
+
 class BloomyBrain:
 
+    # =====================================
+    # INITIALIZATION
+    # =====================================
+
     def __init__(self):
+
+        if not Config.GEMINI_API_KEY:
+            raise ValueError("GEMINI_API_KEY is missing.")
 
         self.client = genai.Client(
             api_key=Config.GEMINI_API_KEY
@@ -14,85 +27,61 @@ class BloomyBrain:
 
         self.model = Config.GEMINI_MODEL
 
-    # -----------------------------
-    # Language Configuration
-    # -----------------------------
+        self.semaphore = asyncio.Semaphore(5)
+
+    # =====================================
+    # LANGUAGES
+    # =====================================
 
     LANGUAGES = {
 
         "Arabic": "Arabic",
-
         "English": "English",
-
         "French": "French",
-
         "German": "German",
-
         "Spanish": "Spanish",
-
         "Turkish": "Turkish",
-
         "Japanese": "Japanese",
-
         "Korean": "Korean",
-
         "Chinese": "Chinese",
-
         "Russian": "Russian",
-
         "Portuguese": "Portuguese",
-
         "Italian": "Italian",
-
         "Hindi": "Hindi",
-
         "Indonesian": "Indonesian",
-
         "Urdu": "Urdu"
 
     }
 
+    # =====================================
+    # DIALECTS
+    # =====================================
+
     DIALECTS = {
 
         "Saudi": "Saudi Arabian Arabic",
-
         "Najdi": "Najdi Saudi Arabic",
-
         "Hijazi": "Hijazi Saudi Arabic",
-
         "Eastern": "Eastern Saudi Arabic",
-
         "Egyptian": "Egyptian Arabic",
-
         "Levantine": "Levantine Arabic",
-
         "Iraqi": "Iraqi Arabic",
-
         "Kuwaiti": "Kuwaiti Arabic",
-
         "Emirati": "Emirati Arabic",
-
         "Qatari": "Qatari Arabic",
-
         "Bahraini": "Bahraini Arabic",
-
         "Omani": "Omani Arabic",
-
         "Moroccan": "Moroccan Arabic",
-
         "Algerian": "Algerian Arabic",
-
         "Tunisian": "Tunisian Arabic",
-
         "Yemeni": "Yemeni Arabic",
-
         "Sudanese": "Sudanese Arabic"
 
     }
 
-    # -----------------------------
-    # Personality Configuration
-    # -----------------------------
+    # =====================================
+    # PERSONALITIES
+    # =====================================
 
     PERSONALITIES = {
 
@@ -146,9 +135,9 @@ class BloomyBrain:
 
     }
 
-    # -----------------------------
-    # System Prompt
-    # -----------------------------
+    # =====================================
+    # SYSTEM PROMPT
+    # =====================================
 
     def build_system_prompt(
         self,
@@ -171,7 +160,7 @@ class BloomyBrain:
 
         personality_description = self.PERSONALITIES.get(
             personality,
-            self.PERSONALITIES["Friendly"]
+            personality
         )
 
         prompt = f"""
@@ -184,16 +173,14 @@ Your name is {bot_name}.
 LANGUAGE:
 Your required response language is {language_name}.
 
-IMPORTANT:
 You MUST respond in {language_name}.
-Do not switch languages just because the user writes
-in another language.
+Never switch languages unless explicitly instructed.
 
 DIALECT:
-Your selected dialect is {dialect_name}.
+Selected dialect: {dialect_name}.
 
-If the selected dialect is relevant to the response,
-use its natural vocabulary and expressions.
+Use natural vocabulary and expressions
+appropriate for the selected dialect.
 
 PERSONALITY:
 {personality_description}
@@ -202,63 +189,68 @@ BEHAVIOR:
 - Understand the full conversation context.
 - Give accurate and useful answers.
 - Avoid repeating previous responses.
-- Do not invent information.
+- Never invent information.
 - Be natural and conversational.
-- Respect the user's selected language.
-- Keep your identity consistent.
+- Respect the selected language.
+- Maintain a consistent identity.
 - Do not claim access to unavailable information.
-- Use formatting when it improves readability.
+- Use formatting when useful.
+- Avoid unnecessary introductions.
+- Answer the user's actual question.
+
+MEMORY:
+Use the conversation history to understand context.
+Do not claim to remember information that is not present.
 
 CUSTOM INSTRUCTIONS:
 {custom_instructions or "No additional custom instructions."}
 
-LANGUAGE PRIORITY:
-The selected language is mandatory.
-The dialect is an additional speaking style.
-The personality controls your tone, not your language.
+INSTRUCTION PRIORITY:
+1. Safety and platform rules.
+2. Selected language.
+3. Custom instructions.
+4. Personality.
+5. Dialect.
+
+The selected language controls your response language.
+The dialect controls your speaking style.
+The personality controls your tone.
 """
 
-        return prompt
+        return prompt.strip()
 
-    # -----------------------------
-    # Generate Response
-    # -----------------------------
+    # =====================================
+    # HISTORY PROCESSING
+    # =====================================
 
-    async def generate(
-        self,
-        message,
-        history=None,
-        bot_name=None,
-        language="Arabic",
-        dialect="Saudi",
-        personality="Friendly",
-        custom_instructions=""
-    ):
+    def prepare_history(self, history, max_messages=500):
 
-        history = history or []
+        if not isinstance(history, list):
+            return []
 
-        bot_name = bot_name or Config.BOT_NAME
+        valid_history = []
 
-        system_prompt = self.build_system_prompt(
-            bot_name=bot_name,
-            language=language,
-            dialect=dialect,
-            personality=personality,
-            custom_instructions=custom_instructions
-        )
+        for item in history[-max_messages:]:
 
-        contents = []
-
-        for item in history:
+            if not isinstance(item, dict):
+                continue
 
             role = item.get("role")
 
-            content = item.get("content", "")
+            content = item.get("content")
+
+            if role not in ("user", "assistant"):
+                continue
+
+            if not isinstance(content, str):
+                continue
+
+            content = content.strip()
 
             if not content:
                 continue
 
-            contents.append({
+            valid_history.append({
 
                 "role": (
                     "model"
@@ -274,6 +266,54 @@ The personality controls your tone, not your language.
 
             })
 
+        return valid_history
+
+    # =====================================
+    # GENERATE RESPONSE
+    # =====================================
+
+    async def generate(
+        self,
+        message,
+        history=None,
+        bot_name=None,
+        language="Arabic",
+        dialect="Saudi",
+        personality="Friendly",
+        custom_instructions=""
+    ):
+
+        if not isinstance(message, str):
+            raise ValueError("Message must be a string.")
+
+        message = message.strip()
+
+        if not message:
+            raise ValueError("Message cannot be empty.")
+
+        bot_name = bot_name or Config.BOT_NAME
+
+        history = self.prepare_history(
+            history or [],
+            max_messages=500
+        )
+
+        system_prompt = self.build_system_prompt(
+
+            bot_name=bot_name,
+
+            language=language,
+
+            dialect=dialect,
+
+            personality=personality,
+
+            custom_instructions=custom_instructions
+
+        )
+
+        contents = history
+
         contents.append({
 
             "role": "user",
@@ -286,35 +326,51 @@ The personality controls your tone, not your language.
 
         })
 
-        response = await self.client.aio.models.generate_content(
+        try:
 
-            model=self.model,
+            async with self.semaphore:
 
-            contents=contents,
+                response = await self.client.aio.models.generate_content(
 
-            config=types.GenerateContentConfig(
+                    model=self.model,
 
-                system_instruction=system_prompt,
+                    contents=contents,
 
-                temperature=Config.TEMPERATURE,
+                    config=types.GenerateContentConfig(
 
-                max_output_tokens=Config.MAX_OUTPUT_TOKENS
+                        system_instruction=system_prompt,
 
+                        temperature=Config.TEMPERATURE,
+
+                        max_output_tokens=Config.MAX_OUTPUT_TOKENS
+
+                    )
+
+                )
+
+            if not response:
+                raise RuntimeError("Gemini returned no response.")
+
+            if not response.text:
+
+                raise RuntimeError(
+                    "Gemini returned an empty response."
+                )
+
+            return response.text.strip()
+
+        except Exception as error:
+
+            logger.exception(
+                "Gemini generation failed: %s",
+                error
             )
 
-        )
+            raise
 
-        if not response.text:
-
-            raise RuntimeError(
-                "Gemini returned an empty response."
-            )
-
-        return response.text.strip()
-
-    # -----------------------------
-    # Model Information
-    # -----------------------------
+    # =====================================
+    # MODEL INFORMATION
+    # =====================================
 
     def get_model_name(self):
 
@@ -331,3 +387,48 @@ The personality controls your tone, not your language.
     def get_supported_personalities(self):
 
         return list(self.PERSONALITIES.keys())
+
+    # =====================================
+    # CUSTOM PERSONALITY SUPPORT
+    # =====================================
+
+    def register_personality(
+        self,
+        name,
+        description
+    ):
+
+        if not name or not description:
+            raise ValueError("Name and description are required.")
+
+        self.PERSONALITIES[name] = description
+
+    def remove_personality(self, name):
+
+        if name in self.PERSONALITIES:
+
+            if name in (
+                "Friendly",
+                "Professional"
+            ):
+                raise ValueError(
+                    "Cannot remove protected personalities."
+                )
+
+            del self.PERSONALITIES[name]
+
+    # =====================================
+    # CLIENT SHUTDOWN
+    # =====================================
+
+    async def close(self):
+
+        try:
+
+            await self.client.aio.aclose()
+
+        except Exception:
+
+            logger.exception(
+                "Failed to close Gemini client."
+            )
