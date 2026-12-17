@@ -7,24 +7,41 @@ from config import Config
 
 class Memory:
 
+    MEMORY_MODES = {
+        "short": 10,
+        "normal": 50,
+        "long": 200,
+        "professional": 500
+    }
+
     def __init__(self):
 
-        os.makedirs(
-            os.path.dirname(Config.DATABASE_PATH),
-            exist_ok=True
-        )
+        database_path = Config.DATABASE_PATH
+
+        database_directory = os.path.dirname(database_path)
+
+        if database_directory:
+            os.makedirs(database_directory, exist_ok=True)
 
         self.connection = sqlite3.connect(
-            Config.DATABASE_PATH,
+            database_path,
             check_same_thread=False,
-            timeout=20
+            timeout=30
         )
 
         self.connection.row_factory = sqlite3.Row
 
+        self.connection.execute("PRAGMA journal_mode=WAL")
+        self.connection.execute("PRAGMA synchronous=NORMAL")
+        self.connection.execute("PRAGMA busy_timeout=30000")
+
         self.lock = threading.RLock()
 
         self.create_tables()
+
+    # =====================================
+    # DATABASE TABLES
+    # =====================================
 
     def create_tables(self):
 
@@ -51,8 +68,7 @@ class Memory:
             """)
 
             cursor.execute("""
-                CREATE INDEX IF NOT EXISTS
-                idx_messages_user
+                CREATE INDEX IF NOT EXISTS idx_messages_user
 
                 ON messages(guild_id, user_id, id)
             """)
@@ -73,9 +89,53 @@ class Memory:
 
             self.connection.commit()
 
-    # -----------------------------
-    # Message Memory
-    # -----------------------------
+    # =====================================
+    # MEMORY MODE SYSTEM
+    # =====================================
+
+    def get_memory_mode(self, guild_id, user_id):
+
+        user_scope = self.user_scope(guild_id, user_id)
+
+        guild_scope = self.guild_scope(guild_id)
+
+        mode = self.get_setting(
+            user_scope,
+            "memory_mode"
+        )
+
+        if not mode:
+            mode = self.get_setting(
+                guild_scope,
+                "memory_mode",
+                "normal"
+            )
+
+        if mode not in self.MEMORY_MODES:
+            mode = "normal"
+
+        return mode
+
+    def set_memory_mode(self, guild_id, user_id, mode):
+
+        if mode not in self.MEMORY_MODES:
+            raise ValueError("Invalid memory mode")
+
+        self.set_setting(
+            self.user_scope(guild_id, user_id),
+            "memory_mode",
+            mode
+        )
+
+    def get_memory_limit(self, guild_id, user_id):
+
+        mode = self.get_memory_mode(guild_id, user_id)
+
+        return self.MEMORY_MODES[mode]
+
+    # =====================================
+    # MESSAGE MEMORY
+    # =====================================
 
     def add_message(
         self,
@@ -88,65 +148,93 @@ class Memory:
         if role not in ("user", "assistant"):
             raise ValueError("Invalid message role")
 
+        if not isinstance(content, str):
+            content = str(content)
+
+        if not content.strip():
+            return
+
+        memory_limit = self.get_memory_limit(
+            guild_id,
+            user_id
+        )
+
         with self.lock:
 
             cursor = self.connection.cursor()
 
-            cursor.execute("""
-                INSERT INTO messages (
+            try:
+
+                cursor.execute("""
+                    INSERT INTO messages (
+                        guild_id,
+                        user_id,
+                        role,
+                        content
+                    )
+
+                    VALUES (?, ?, ?, ?)
+
+                """, (
                     guild_id,
                     user_id,
                     role,
                     content
-                )
+                ))
 
-                VALUES (?, ?, ?, ?)
-
-            """, (
-                guild_id,
-                user_id,
-                role,
-                content
-            ))
-
-            cursor.execute("""
-                DELETE FROM messages
-
-                WHERE guild_id = ?
-
-                AND user_id = ?
-
-                AND id NOT IN (
-
-                    SELECT id
-
-                    FROM messages
+                cursor.execute("""
+                    DELETE FROM messages
 
                     WHERE guild_id = ?
 
                     AND user_id = ?
 
-                    ORDER BY id DESC
+                    AND id NOT IN (
 
-                    LIMIT ?
+                        SELECT id
 
-                )
+                        FROM messages
 
-            """, (
-                guild_id,
-                user_id,
-                guild_id,
-                user_id,
-                Config.MEMORY_LIMIT
-            ))
+                        WHERE guild_id = ?
 
-            self.connection.commit()
+                        AND user_id = ?
+
+                        ORDER BY id DESC
+
+                        LIMIT ?
+
+                    )
+
+                """, (
+                    guild_id,
+                    user_id,
+                    guild_id,
+                    user_id,
+                    memory_limit
+                ))
+
+                self.connection.commit()
+
+            except Exception:
+
+                self.connection.rollback()
+                raise
 
     def get_history(
         self,
         guild_id: int,
-        user_id: int
+        user_id: int,
+        limit=None
     ):
+
+        if limit is None:
+
+            limit = self.get_memory_limit(
+                guild_id,
+                user_id
+            )
+
+        limit = max(1, min(int(limit), 500))
 
         with self.lock:
 
@@ -168,7 +256,7 @@ class Memory:
             """, (
                 guild_id,
                 user_id,
-                Config.MEMORY_LIMIT
+                limit
             ))
 
             rows = cursor.fetchall()
@@ -232,9 +320,9 @@ class Memory:
 
             return cursor.fetchone()[0]
 
-    # -----------------------------
-    # Settings System
-    # -----------------------------
+    # =====================================
+    # SETTINGS SYSTEM
+    # =====================================
 
     def set_setting(
         self,
@@ -248,28 +336,35 @@ class Memory:
 
         with self.lock:
 
-            self.connection.execute("""
-                INSERT INTO settings (
+            try:
+
+                self.connection.execute("""
+                    INSERT INTO settings (
+                        scope,
+                        setting_key,
+                        setting_value
+                    )
+
+                    VALUES (?, ?, ?)
+
+                    ON CONFLICT(scope, setting_key)
+
+                    DO UPDATE SET
+
+                        setting_value = excluded.setting_value
+
+                """, (
                     scope,
-                    setting_key,
-                    setting_value
-                )
+                    key,
+                    str(value)
+                ))
 
-                VALUES (?, ?, ?)
+                self.connection.commit()
 
-                ON CONFLICT(scope, setting_key)
+            except Exception:
 
-                DO UPDATE SET
-
-                    setting_value = excluded.setting_value
-
-            """, (
-                scope,
-                key,
-                str(value)
-            ))
-
-            self.connection.commit()
+                self.connection.rollback()
+                raise
 
     def get_setting(
         self,
@@ -346,9 +441,9 @@ class Memory:
                 for row in cursor.fetchall()
             }
 
-    # -----------------------------
-    # Scope Helpers
-    # -----------------------------
+    # =====================================
+    # SCOPE HELPERS
+    # =====================================
 
     @staticmethod
     def guild_scope(guild_id: int):
@@ -363,9 +458,9 @@ class Memory:
 
         return f"user:{guild_id}:{user_id}"
 
-    # -----------------------------
-    # User Language
-    # -----------------------------
+    # =====================================
+    # USER LANGUAGE
+    # =====================================
 
     def get_language(
         self,
@@ -392,9 +487,9 @@ class Memory:
             language
         )
 
-    # -----------------------------
-    # Channel Configuration
-    # -----------------------------
+    # =====================================
+    # CHANNEL CONFIGURATION
+    # =====================================
 
     def set_bot_channel(
         self,
@@ -417,12 +512,42 @@ class Memory:
 
         return int(value) if value else None
 
-    # -----------------------------
-    # Database Shutdown
-    # -----------------------------
+    # =====================================
+    # DATABASE STATISTICS
+    # =====================================
+
+    def get_database_stats(self):
+
+        with self.lock:
+
+            cursor = self.connection.cursor()
+
+            cursor.execute("""
+                SELECT COUNT(*) FROM messages
+            """)
+
+            total_messages = cursor.fetchone()[0]
+
+            cursor.execute("""
+                SELECT COUNT(*) FROM settings
+            """)
+
+            total_settings = cursor.fetchone()[0]
+
+            return {
+                "messages": total_messages,
+                "settings": total_settings
+            }
+
+    # =====================================
+    # DATABASE SHUTDOWN
+    # =====================================
 
     def close(self):
 
         with self.lock:
 
-            self.connection.close()
+            if self.connection:
+
+                self.connection.commit()
+                self.connection.close()
