@@ -1,47 +1,97 @@
 import discord
 import re
+import json
+import asyncio
+import traceback
 
 from discord import app_commands
 from discord.ext import commands
 
 from config import Config
-
 from core.memory import Memory
 from core.gemini import BloomyBrain
 
 
-# =====================================
-# INITIALIZATION
-# =====================================
+# ==========================================
+# BLOOMY AI V1.2
+# ==========================================
 
 memory = Memory()
-
 brain = BloomyBrain()
 
-
 intents = discord.Intents.default()
-
 intents.message_content = True
-
 intents.guilds = True
-
 intents.messages = True
 
 
-# =====================================
+# ==========================================
+# MEMORY MODES
+# ==========================================
+
+MEMORY_MODES = {
+    "short": {
+        "name": "ذاكرة قصيرة",
+        "limit": 10
+    },
+    "normal": {
+        "name": "ذاكرة عادية",
+        "limit": 50
+    },
+    "long": {
+        "name": "ذاكرة طويلة",
+        "limit": 200
+    },
+    "professional": {
+        "name": "ذاكرة معقدة احترافية",
+        "limit": 500
+    }
+}
+
+
+# ==========================================
+# DEFAULT PERSONALITIES
+# ==========================================
+
+DEFAULT_PERSONALITIES = {
+    "Friendly": "ودود واجتماعي ومتعاون.",
+    "Funny": "كوميدي وخفيف دم ويحب المزاح.",
+    "Sarcastic": "ساخر وذكي ويستخدم التعليقات الطريفة.",
+    "Professional": "احترافي ورسمي ودقيق.",
+    "Creative": "مبدع ويقدم أفكاراً جديدة.",
+    "Teacher": "معلم صبور يشرح المعلومات.",
+    "Developer": "مبرمج خبير بالتقنيات والبرمجة.",
+    "Philosopher": "فيلسوف يحب التفكير والتحليل.",
+    "Analyst": "محلل منطقي ودقيق.",
+    "Curious": "فضولي ويحب استكشاف المواضيع.",
+    "Calm": "هادئ ومتزن.",
+    "Talkative": "اجتماعي ويحب التفاصيل.",
+    "Short": "مختصر ومباشر.",
+    "Formal": "رسمي جداً.",
+    "Casual": "عفوي ويتحدث بطريقة طبيعية.",
+    "Gamer": "لاعب يحب الألعاب والتقنيات.",
+    "Wise": "حكيم ويقدم نصائح متزنة.",
+    "Mysterious": "غامض ومثير للاهتمام.",
+    "Cold": "هادئ وقليل التعبير.",
+    "Energetic": "حيوي ونشيط.",
+    "Tech": "خبير بالتكنولوجيا.",
+    "Storyteller": "راوي قصص مبدع.",
+    "Critic": "ناقد ويحلل التفاصيل.",
+    "Social": "اجتماعي ويحب النقاش."
+}
+
+
+# ==========================================
 # BOT CLASS
-# =====================================
+# ==========================================
 
 class BloomyBot(commands.Bot):
 
     def __init__(self):
 
         super().__init__(
-
             command_prefix=commands.when_mentioned,
-
             intents=intents
-
         )
 
     async def setup_hook(self):
@@ -49,7 +99,7 @@ class BloomyBot(commands.Bot):
         synced = await self.tree.sync()
 
         print(
-            f"[Bloomy] Synced {len(synced)} Slash Commands"
+            f"[Bloomy] Synced {len(synced)} commands"
         )
 
     async def close(self):
@@ -62,9 +112,134 @@ class BloomyBot(commands.Bot):
 bot = BloomyBot()
 
 
-# =====================================
+# ==========================================
+# DATABASE HELPERS
+# ==========================================
+
+def guild_scope(guild_id):
+
+    return memory.guild_scope(guild_id)
+
+
+def user_scope(guild_id, user_id):
+
+    return memory.user_scope(guild_id, user_id)
+
+
+def get_user_setting(guild_id, user_id, key, default=None):
+
+    return memory.get_setting(
+        user_scope(guild_id, user_id),
+        key,
+        default
+    )
+
+
+def set_user_setting(guild_id, user_id, key, value):
+
+    memory.set_setting(
+        user_scope(guild_id, user_id),
+        key,
+        value
+    )
+
+
+def get_guild_setting(guild_id, key, default=None):
+
+    return memory.get_setting(
+        guild_scope(guild_id),
+        key,
+        default
+    )
+
+
+def set_guild_setting(guild_id, key, value):
+
+    memory.set_setting(
+        guild_scope(guild_id),
+        key,
+        value
+    )
+
+
+def is_admin(interaction):
+
+    if not interaction.guild:
+        return False
+
+    permissions = interaction.user.guild_permissions
+
+    return (
+        permissions.administrator
+        or permissions.manage_guild
+    )
+
+
+async def require_admin(interaction):
+
+    if not is_admin(interaction):
+
+        await interaction.response.send_message(
+            "⛔ هذا الأمر مخصص للإدارة فقط.",
+            ephemeral=True
+        )
+
+        return False
+
+    return True
+
+
+# ==========================================
+# PERSONALITY DATABASE
+# ==========================================
+
+def get_custom_personalities(guild_id):
+
+    raw = get_guild_setting(
+        guild_id,
+        "custom_personalities",
+        "{}"
+    )
+
+    try:
+        return json.loads(raw)
+
+    except (json.JSONDecodeError, TypeError):
+
+        return {}
+
+
+def save_custom_personalities(guild_id, personalities):
+
+    set_guild_setting(
+        guild_id,
+        "custom_personalities",
+        json.dumps(
+            personalities,
+            ensure_ascii=False
+        )
+    )
+
+
+def get_personality_description(
+    guild_id,
+    personality_name
+):
+
+    custom = get_custom_personalities(guild_id)
+
+    if personality_name in custom:
+
+        return custom[personality_name]
+
+    return DEFAULT_PERSONALITIES.get(
+        personality_name
+    )
+
+
+# ==========================================
 # READY EVENT
-# =====================================
+# ==========================================
 
 @bot.event
 async def on_ready():
@@ -79,27 +254,65 @@ async def on_ready():
 
     print(f"Model: {Config.GEMINI_MODEL}")
 
-    print("Language: Arabic")
+    print("Default Language: Arabic")
 
     print("=" * 45)
 
 
-# =====================================
-# AI RESPONSE HANDLER
-# =====================================
+# ==========================================
+# AI PROCESSOR
+# ==========================================
 
-async def process_ai_message(
-    message,
-    user_message
-):
+async def process_ai_message(message, user_message):
 
     guild_id = message.guild.id
-
     user_id = message.author.id
 
-    user_scope = memory.user_scope(
+    scope = user_scope(guild_id, user_id)
+
+    language = memory.get_language(
         guild_id,
         user_id
+    )
+
+    bot_name = get_user_setting(
+        guild_id,
+        user_id,
+        "bot_name",
+        Config.BOT_NAME
+    )
+
+    personality = get_user_setting(
+        guild_id,
+        user_id,
+        "personality",
+        Config.DEFAULT_PERSONALITY
+    )
+
+    dialect = get_user_setting(
+        guild_id,
+        user_id,
+        "dialect",
+        Config.DEFAULT_DIALECT
+    )
+
+    instructions = get_user_setting(
+        guild_id,
+        user_id,
+        "instructions",
+        ""
+    )
+
+    memory_mode = get_user_setting(
+        guild_id,
+        user_id,
+        "memory_mode",
+        "normal"
+    )
+
+    mode_config = MEMORY_MODES.get(
+        memory_mode,
+        MEMORY_MODES["normal"]
     )
 
     history = memory.get_history(
@@ -107,34 +320,23 @@ async def process_ai_message(
         user_id
     )
 
-    language = memory.get_language(
+    # Limit context sent to Gemini.
+    # Persistent storage limits are managed by memory.py.
+
+    history = history[-mode_config["limit"]:]
+
+    personality_description = get_personality_description(
         guild_id,
-        user_id
+        personality
     )
 
-    bot_name = memory.get_setting(
-        user_scope,
-        "bot_name",
-        Config.BOT_NAME
-    )
+    if personality_description:
 
-    personality = memory.get_setting(
-        user_scope,
-        "personality",
-        Config.DEFAULT_PERSONALITY
-    )
-
-    dialect = memory.get_setting(
-        user_scope,
-        "dialect",
-        Config.DEFAULT_DIALECT
-    )
-
-    instructions = memory.get_setting(
-        user_scope,
-        "instructions",
-        ""
-    )
+        instructions = (
+            instructions
+            + "\n\nPERSONALITY:\n"
+            + personality_description
+        )
 
     try:
 
@@ -172,18 +374,9 @@ async def process_ai_message(
             response
         )
 
-        # Split long responses
-
         chunks = [
-
-            response[i:i + Config.MAX_DISCORD_MESSAGE_LENGTH]
-
-            for i in range(
-                0,
-                len(response),
-                Config.MAX_DISCORD_MESSAGE_LENGTH
-            )
-
+            response[i:i + 1900]
+            for i in range(0, len(response), 1900)
         ]
 
         for chunk in chunks:
@@ -199,15 +392,17 @@ async def process_ai_message(
             f"[Bloomy AI Error] {type(error).__name__}: {error}"
         )
 
+        traceback.print_exc()
+
         await message.reply(
-            "واجهت مشكلة أثناء معالجة طلبك. حاول مرة ثانية.",
+            "حدث خطأ أثناء معالجة طلبك. حاول مرة ثانية.",
             mention_author=False
         )
 
 
-# =====================================
+# ==========================================
 # MESSAGE LISTENER
-# =====================================
+# ==========================================
 
 @bot.event
 async def on_message(message):
@@ -223,11 +418,7 @@ async def on_message(message):
 
     guild_id = message.guild.id
 
-    # Check mention
-
     mentioned = bot.user in message.mentions
-
-    # Check configured channel
 
     configured_channel = memory.get_bot_channel(
         guild_id
@@ -237,36 +428,26 @@ async def on_message(message):
         configured_channel == message.channel.id
     )
 
-    # Check auto reply setting
-
-    auto_reply = memory.get_setting(
-        memory.guild_scope(guild_id),
+    auto_reply = get_guild_setting(
+        guild_id,
         "auto_reply",
         "true"
     )
 
     auto_reply_enabled = (
-        auto_reply.lower() == "true"
+        str(auto_reply).lower() == "true"
     )
 
     should_reply = (
-
         mentioned
-
         or (
-
             is_configured_channel
-
             and auto_reply_enabled
-
         )
-
     )
 
     if not should_reply:
         return
-
-    # Remove bot mention from message
 
     user_message = re.sub(
         rf"<@!?{bot.user.id}>",
@@ -283,44 +464,79 @@ async def on_message(message):
         user_message
     )
 
-    await bot.process_commands(message)
 
-
-# =====================================
-# CHAT SLASH COMMAND
-# =====================================
+# ==========================================
+# SLASH COMMAND: CHAT
+# ==========================================
 
 @bot.tree.command(
     name="chat",
     description="Talk with Bloomy AI"
 )
 @app_commands.describe(
-    message="Your message to Bloomy AI"
+    message="Your message"
 )
-async def chat(
-    interaction: discord.Interaction,
-    message: str
-):
+async def chat(interaction, message: str):
 
     await interaction.response.defer(
         thinking=True
     )
 
     guild_id = interaction.guild_id or 0
-
     user_id = interaction.user.id
 
-    user_scope = memory.user_scope(
-        guild_id,
-        user_id
-    )
-
-    history = memory.get_history(
-        guild_id,
-        user_id
-    )
+    scope = user_scope(guild_id, user_id)
 
     try:
+
+        history = memory.get_history(
+            guild_id,
+            user_id
+        )
+
+        mode = get_user_setting(
+            guild_id,
+            user_id,
+            "memory_mode",
+            "normal"
+        )
+
+        limit = MEMORY_MODES.get(
+            mode,
+            MEMORY_MODES["normal"]
+        )["limit"]
+
+        history = history[-limit:]
+
+        personality = get_user_setting(
+            guild_id,
+            user_id,
+            "personality",
+            Config.DEFAULT_PERSONALITY
+        )
+
+        instructions = get_user_setting(
+            guild_id,
+            user_id,
+            "instructions",
+            ""
+        )
+
+        description = None
+
+        if interaction.guild:
+
+            description = get_personality_description(
+                guild_id,
+                personality
+            )
+
+        if description:
+
+            instructions += (
+                "\n\nPERSONALITY:\n"
+                + description
+            )
 
         response = await brain.generate(
 
@@ -328,8 +544,9 @@ async def chat(
 
             history=history,
 
-            bot_name=memory.get_setting(
-                user_scope,
+            bot_name=get_user_setting(
+                guild_id,
+                user_id,
                 "bot_name",
                 Config.BOT_NAME
             ),
@@ -339,23 +556,16 @@ async def chat(
                 user_id
             ),
 
-            dialect=memory.get_setting(
-                user_scope,
+            dialect=get_user_setting(
+                guild_id,
+                user_id,
                 "dialect",
                 Config.DEFAULT_DIALECT
             ),
 
-            personality=memory.get_setting(
-                user_scope,
-                "personality",
-                Config.DEFAULT_PERSONALITY
-            ),
+            personality=personality,
 
-            custom_instructions=memory.get_setting(
-                user_scope,
-                "instructions",
-                ""
-            )
+            custom_instructions=instructions
 
         )
 
@@ -373,67 +583,54 @@ async def chat(
             response
         )
 
-        await interaction.followup.send(
-            response[:Config.MAX_DISCORD_MESSAGE_LENGTH]
-        )
+        chunks = [
+            response[i:i + 1900]
+            for i in range(0, len(response), 1900)
+        ]
 
-        if len(response) > Config.MAX_DISCORD_MESSAGE_LENGTH:
+        for chunk in chunks:
 
-            remaining = response[
-                Config.MAX_DISCORD_MESSAGE_LENGTH:
-            ]
-
-            for i in range(
-                0,
-                len(remaining),
-                Config.MAX_DISCORD_MESSAGE_LENGTH
-            ):
-
-                await interaction.followup.send(
-                    remaining[
-                        i:i + Config.MAX_DISCORD_MESSAGE_LENGTH
-                    ]
-                )
+            await interaction.followup.send(
+                chunk
+            )
 
     except Exception as error:
 
-        print(
-            f"[Chat Command Error] {error}"
-        )
+        print(f"[Chat Error] {error}")
+
+        traceback.print_exc()
 
         await interaction.followup.send(
-            "حدث خطأ أثناء الاتصال بالذكاء الاصطناعي."
+            "تعذر الاتصال بالذكاء الاصطناعي."
         )
 
 
-# =====================================
-# SETUP COMMAND
-# =====================================
+# ==========================================
+# SLASH COMMAND: SETUP
+# ==========================================
 
 @bot.tree.command(
     name="setup",
-    description="Configure Bloomy AI for this server"
+    description="Configure Bloomy AI"
 )
 @app_commands.describe(
-    channel="Choose the channel where Bloomy automatically replies"
+    channel="Bloomy AI conversation channel"
 )
 @app_commands.checks.has_permissions(
-    manage_guild=True
+    administrator=True
 )
 async def setup(
-    interaction: discord.Interaction,
+    interaction,
     channel: discord.TextChannel
 ):
 
-    guild_id = interaction.guild_id
-
     memory.set_bot_channel(
-        guild_id,
+        interaction.guild_id,
         channel.id
     )
 
-    memory.set_setting(
-        memory.guild_scope(guild_id),
+    set_guild_setting(
+        interaction.guild_id,
         "auto_reply",
         "true"
     )
@@ -443,10 +640,10 @@ async def setup(
         title="🌸 Bloomy AI Setup",
 
         description=(
-            "تم إعداد Bloomy AI بنجاح!\n\n"
-            f"**روم المحادثات:** {channel.mention}\n"
-            "**الرد بالمنشن:** مفعل في جميع الرومات\n"
-            "**الرد التلقائي:** مفعل في الروم المحدد\n"
+            f"**Conversation Channel:** {channel.mention}\n\n"
+            "**Mention Replies:** Enabled\n"
+            "**Automatic Replies:** Enabled\n"
+            "**Status:** Configured"
         ),
 
         color=discord.Color.from_rgb(
@@ -457,8 +654,525 @@ async def setup(
 
     )
 
-    embed.set_footer(
-        text="Bloomy AI Configuration System"
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True
+    )
+
+
+# ==========================================
+# SLASH COMMAND: PERSONALITY
+# ==========================================
+
+@bot.tree.command(
+    name="personality",
+    description="Change Bloomy AI personality"
+)
+@app_commands.describe(
+    name="Personality name"
+)
+async def personality(interaction, name: str):
+
+    guild_id = interaction.guild_id
+
+    if not guild_id:
+
+        await interaction.response.send_message(
+            "استخدم الأمر داخل السيرفر.",
+            ephemeral=True
+        )
+
+        return
+
+    custom = get_custom_personalities(guild_id)
+
+    available = {
+        **DEFAULT_PERSONALITIES,
+        **custom
+    }
+
+    if name not in available:
+
+        await interaction.response.send_message(
+            "الشخصية غير موجودة. استخدم `/personalities`.",
+            ephemeral=True
+        )
+
+        return
+
+    set_user_setting(
+        guild_id,
+        interaction.user.id,
+        "personality",
+        name
+    )
+
+    await interaction.response.send_message(
+        f"🎭 تم تغيير شخصيتك إلى **{name}**.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# LIST PERSONALITIES
+# ==========================================
+
+@bot.tree.command(
+    name="personalities",
+    description="Show available personalities"
+)
+async def personalities(interaction):
+
+    guild_id = interaction.guild_id
+
+    custom = (
+        get_custom_personalities(guild_id)
+        if guild_id else {}
+    )
+
+    embed = discord.Embed(
+        title="🎭 Bloomy AI Personalities",
+        color=discord.Color.blurple()
+    )
+
+    for name, description in DEFAULT_PERSONALITIES.items():
+
+        embed.add_field(
+            name=name,
+            value=description,
+            inline=True
+        )
+
+    if custom:
+
+        embed.add_field(
+            name="Custom Personalities",
+            value="\n".join(custom.keys())[:1000],
+            inline=False
+        )
+
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True
+    )
+
+
+# ==========================================
+# CREATE PERSONALITY
+# ADMIN ONLY
+# ==========================================
+
+@bot.tree.command(
+    name="create_personality",
+    description="Create a custom personality"
+)
+@app_commands.describe(
+    name="Personality name",
+    description="Personality instructions"
+)
+@app_commands.checks.has_permissions(
+    administrator=True
+)
+async def create_personality(
+    interaction,
+    name: str,
+    description: str
+):
+
+    guild_id = interaction.guild_id
+
+    if not guild_id:
+        return
+
+    if len(name) > 40 or len(description) > 1500:
+
+        await interaction.response.send_message(
+            "الاسم بحد أقصى 40 حرفاً والوصف 1500 حرف.",
+            ephemeral=True
+        )
+
+        return
+
+    custom = get_custom_personalities(guild_id)
+
+    if name in DEFAULT_PERSONALITIES or name in custom:
+
+        await interaction.response.send_message(
+            "هذه الشخصية موجودة مسبقاً.",
+            ephemeral=True
+        )
+
+        return
+
+    if len(custom) >= 30:
+
+        await interaction.response.send_message(
+            "وصلت إلى الحد الأقصى للشخصيات المخصصة.",
+            ephemeral=True
+        )
+
+        return
+
+    custom[name] = description
+
+    save_custom_personalities(
+        guild_id,
+        custom
+    )
+
+    await interaction.response.send_message(
+        f"✅ تم إنشاء شخصية **{name}** بنجاح.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# EDIT PERSONALITY
+# ADMIN ONLY
+# ==========================================
+
+@bot.tree.command(
+    name="edit_personality",
+    description="Edit a custom personality"
+)
+@app_commands.describe(
+    name="Existing personality name",
+    description="New personality instructions"
+)
+@app_commands.checks.has_permissions(
+    administrator=True
+)
+async def edit_personality(
+    interaction,
+    name: str,
+    description: str
+):
+
+    guild_id = interaction.guild_id
+
+    if not guild_id:
+        return
+
+    custom = get_custom_personalities(guild_id)
+
+    if name not in custom:
+
+        await interaction.response.send_message(
+            "لم يتم العثور على الشخصية المخصصة.",
+            ephemeral=True
+        )
+
+        return
+
+    if len(description) > 1500:
+
+        await interaction.response.send_message(
+            "الوصف طويل جداً.",
+            ephemeral=True
+        )
+
+        return
+
+    custom[name] = description
+
+    save_custom_personalities(
+        guild_id,
+        custom
+    )
+
+    await interaction.response.send_message(
+        f"✅ تم تعديل شخصية **{name}**.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# DELETE PERSONALITY
+# ADMIN ONLY
+# ==========================================
+
+@bot.tree.command(
+    name="delete_personality",
+    description="Delete a custom personality"
+)
+@app_commands.describe(
+    name="Personality name"
+)
+@app_commands.checks.has_permissions(
+    administrator=True
+)
+async def delete_personality(
+    interaction,
+    name: str
+):
+
+    guild_id = interaction.guild_id
+
+    if not guild_id:
+        return
+
+    custom = get_custom_personalities(guild_id)
+
+    if name not in custom:
+
+        await interaction.response.send_message(
+            "الشخصية غير موجودة.",
+            ephemeral=True
+        )
+
+        return
+
+    del custom[name]
+
+    save_custom_personalities(
+        guild_id,
+        custom
+    )
+
+    await interaction.response.send_message(
+        f"🗑️ تم حذف شخصية **{name}**.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# MEMORY MODE
+# ==========================================
+
+@bot.tree.command(
+    name="memory_mode",
+    description="Change your memory type"
+)
+@app_commands.choices(
+
+    mode=[
+
+        app_commands.Choice(
+            name="ذاكرة قصيرة",
+            value="short"
+        ),
+
+        app_commands.Choice(
+            name="ذاكرة عادية",
+            value="normal"
+        ),
+
+        app_commands.Choice(
+            name="ذاكرة طويلة",
+            value="long"
+        ),
+
+        app_commands.Choice(
+            name="ذاكرة معقدة احترافية",
+            value="professional"
+        )
+
+    ]
+
+)
+async def memory_mode(
+    interaction,
+    mode: app_commands.Choice[str]
+):
+
+    guild_id = interaction.guild_id or 0
+
+    user_id = interaction.user.id
+
+    set_user_setting(
+        guild_id,
+        user_id,
+        "memory_mode",
+        mode.value
+    )
+
+    selected = MEMORY_MODES[mode.value]
+
+    await interaction.response.send_message(
+
+        f"🧠 تم تغيير نوع الذاكرة إلى **{selected['name']}**.\n"
+        f"حد السياق المطلوب: `{selected['limit']}` رسالة.",
+
+        ephemeral=True
+
+    )
+
+
+# ==========================================
+# CUSTOM INSTRUCTIONS
+# ADMIN ONLY
+# ==========================================
+
+@bot.tree.command(
+    name="server_instructions",
+    description="Set server-wide AI instructions"
+)
+@app_commands.describe(
+    instructions="Custom instructions for Bloomy"
+)
+@app_commands.checks.has_permissions(
+    administrator=True
+)
+async def server_instructions(
+    interaction,
+    instructions: str
+):
+
+    if len(instructions) > 3000:
+
+        await interaction.response.send_message(
+            "الحد الأقصى 3000 حرف.",
+            ephemeral=True
+        )
+
+        return
+
+    set_guild_setting(
+        interaction.guild_id,
+        "instructions",
+        instructions
+    )
+
+    await interaction.response.send_message(
+        "✍️ تم حفظ تعليمات السيرفر.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# RENAME
+# ADMIN ONLY
+# ==========================================
+
+@bot.tree.command(
+    name="rename",
+    description="Change your Bloomy AI name"
+)
+@app_commands.describe(
+    name="New AI name"
+)
+@app_commands.checks.has_permissions(
+    administrator=True
+)
+async def rename(
+    interaction,
+    name: str
+):
+
+    if len(name) > 50:
+
+        await interaction.response.send_message(
+            "الاسم طويل جداً.",
+            ephemeral=True
+        )
+
+        return
+
+    set_guild_setting(
+        interaction.guild_id,
+        "bot_custom_name",
+        name
+    )
+
+    await interaction.response.send_message(
+        f"🌸 تم تغيير اسم Bloomy في إعدادات السيرفر إلى **{name}**.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# CLEAR MEMORY
+# ==========================================
+
+@bot.tree.command(
+    name="clear",
+    description="Clear your conversation memory"
+)
+async def clear(interaction):
+
+    memory.clear_history(
+        interaction.guild_id or 0,
+        interaction.user.id
+    )
+
+    await interaction.response.send_message(
+        "🧠 تم مسح ذاكرتك المحادثية.",
+        ephemeral=True
+    )
+
+
+# ==========================================
+# PROFILE
+# ==========================================
+
+@bot.tree.command(
+    name="profile",
+    description="View your Bloomy profile"
+)
+async def profile(interaction):
+
+    guild_id = interaction.guild_id or 0
+
+    user_id = interaction.user.id
+
+    mode = get_user_setting(
+        guild_id,
+        user_id,
+        "memory_mode",
+        "normal"
+    )
+
+    scope = user_scope(guild_id, user_id)
+
+    embed = discord.Embed(
+        title="🌸 Bloomy AI Profile",
+        color=discord.Color.blurple()
+    )
+
+    embed.add_field(
+        name="Language",
+        value=memory.get_language(
+            guild_id,
+            user_id
+        )
+    )
+
+    embed.add_field(
+        name="Personality",
+        value=get_user_setting(
+            guild_id,
+            user_id,
+            "personality",
+            Config.DEFAULT_PERSONALITY
+        )
+    )
+
+    embed.add_field(
+        name="Dialect",
+        value=get_user_setting(
+            guild_id,
+            user_id,
+            "dialect",
+            Config.DEFAULT_DIALECT
+        )
+    )
+
+    embed.add_field(
+        name="Memory Mode",
+        value=MEMORY_MODES.get(
+            mode,
+            MEMORY_MODES["normal"]
+        )["name"]
+    )
+
+    embed.add_field(
+        name="Messages",
+        value=str(
+            memory.get_message_count(
+                guild_id,
+                user_id
+            )
+        )
     )
 
     await interaction.response.send_message(
@@ -467,273 +1181,71 @@ async def setup(
     )
 
 
-# =====================================
-# LANGUAGE COMMAND
-# =====================================
-
-@bot.tree.command(
-    name="language",
-    description="Change your Bloomy AI response language"
-)
-@app_commands.describe(
-    language="Choose your preferred language"
-)
-@app_commands.choices(
-    language=[
-
-        app_commands.Choice(
-            name="العربية",
-            value="Arabic"
-        ),
-
-        app_commands.Choice(
-            name="English",
-            value="English"
-        ),
-
-        app_commands.Choice(
-            name="Français",
-            value="French"
-        ),
-
-        app_commands.Choice(
-            name="Deutsch",
-            value="German"
-        ),
-
-        app_commands.Choice(
-            name="Español",
-            value="Spanish"
-        ),
-
-        app_commands.Choice(
-            name="Türkçe",
-            value="Turkish"
-        ),
-
-        app_commands.Choice(
-            name="日本語",
-            value="Japanese"
-        ),
-
-        app_commands.Choice(
-            name="한국어",
-            value="Korean"
-        ),
-
-        app_commands.Choice(
-            name="中文",
-            value="Chinese"
-        ),
-
-        app_commands.Choice(
-            name="Русский",
-            value="Russian"
-        ),
-
-        app_commands.Choice(
-            name="Português",
-            value="Portuguese"
-        ),
-
-        app_commands.Choice(
-            name="Italiano",
-            value="Italian"
-        ),
-
-        app_commands.Choice(
-            name="हिन्दी",
-            value="Hindi"
-        ),
-
-        app_commands.Choice(
-            name="Bahasa Indonesia",
-            value="Indonesian"
-        ),
-
-        app_commands.Choice(
-            name="اردو",
-            value="Urdu"
-        )
-
-    ]
-)
-async def language(
-    interaction: discord.Interaction,
-    language: app_commands.Choice[str]
-):
-
-    guild_id = interaction.guild_id or 0
-
-    user_id = interaction.user.id
-
-    memory.set_language(
-        guild_id,
-        user_id,
-        language.value
-    )
-
-    await interaction.response.send_message(
-
-        f"🌸 تم تغيير لغة Bloomy AI إلى **{language.name}**.\n"
-        "سيتم تطبيق اللغة على ردوده القادمة.",
-
-        ephemeral=True
-
-    )
-
-
-# =====================================
-# CLEAR MEMORY COMMAND
-# =====================================
-
-@bot.tree.command(
-    name="clear",
-    description="Clear your Bloomy AI conversation memory"
-)
-async def clear(
-    interaction: discord.Interaction
-):
-
-    guild_id = interaction.guild_id or 0
-
-    user_id = interaction.user.id
-
-    memory.clear_history(
-        guild_id,
-        user_id
-    )
-
-    await interaction.response.send_message(
-        "🧠 تم مسح ذاكرتك المحادثية بنجاح.",
-        ephemeral=True
-    )
-
-
-# =====================================
-# PING COMMAND
-# =====================================
+# ==========================================
+# PING
+# ==========================================
 
 @bot.tree.command(
     name="ping",
     description="Check Bloomy AI latency"
 )
-async def ping(
-    interaction: discord.Interaction
-):
+async def ping(interaction):
 
-    latency = round(
-        bot.latency * 1000
-    )
-
-    embed = discord.Embed(
-
-        title="🌸 Bloomy AI Status",
-
-        description=(
-            f"**Latency:** `{latency}ms`\n"
-            f"**Servers:** `{len(bot.guilds)}`\n"
-            f"**Status:** Online"
-        ),
-
-        color=discord.Color.green()
-
-    )
+    latency = round(bot.latency * 1000)
 
     await interaction.response.send_message(
-        embed=embed
+        f"🌸 Bloomy AI Online\nLatency: `{latency}ms`"
     )
 
 
-# =====================================
-# PROFILE COMMAND
-# =====================================
+# ==========================================
+# HELP
+# ==========================================
 
 @bot.tree.command(
-    name="profile",
-    description="View your Bloomy AI configuration"
+    name="help",
+    description="Show Bloomy AI commands"
 )
-async def profile(
-    interaction: discord.Interaction
-):
-
-    guild_id = interaction.guild_id or 0
-
-    user_id = interaction.user.id
-
-    scope = memory.user_scope(
-        guild_id,
-        user_id
-    )
-
-    language = memory.get_language(
-        guild_id,
-        user_id
-    )
-
-    personality = memory.get_setting(
-        scope,
-        "personality",
-        Config.DEFAULT_PERSONALITY
-    )
-
-    dialect = memory.get_setting(
-        scope,
-        "dialect",
-        Config.DEFAULT_DIALECT
-    )
-
-    bot_name = memory.get_setting(
-        scope,
-        "bot_name",
-        Config.BOT_NAME
-    )
-
-    count = memory.get_message_count(
-        guild_id,
-        user_id
-    )
+async def help_command(interaction):
 
     embed = discord.Embed(
-
-        title="🌸 Your Bloomy AI Profile",
-
-        color=discord.Color.from_rgb(
-            120,
-            90,
-            255
-        )
-
+        title="🌸 Bloomy AI Commands",
+        color=discord.Color.blurple()
     )
 
     embed.add_field(
-        name="Bot Name",
-        value=bot_name,
+        name="General",
+        value=(
+            "`/chat`\n"
+            "`/profile`\n"
+            "`/clear`\n"
+            "`/language`\n"
+            "`/memory_mode`\n"
+            "`/ping`"
+        ),
         inline=True
     )
 
     embed.add_field(
-        name="Language",
-        value=language,
+        name="Personalities",
+        value=(
+            "`/personality`\n"
+            "`/personalities`"
+        ),
         inline=True
     )
 
     embed.add_field(
-        name="Personality",
-        value=personality,
-        inline=True
-    )
-
-    embed.add_field(
-        name="Dialect",
-        value=dialect,
-        inline=True
-    )
-
-    embed.add_field(
-        name="Memory",
-        value=f"{count}/50 messages",
-        inline=True
+        name="Administration",
+        value=(
+            "`/setup`\n"
+            "`/rename`\n"
+            "`/server_instructions`\n"
+            "`/create_personality`\n"
+            "`/edit_personality`\n"
+            "`/delete_personality`"
+        ),
+        inline=False
     )
 
     await interaction.response.send_message(
@@ -742,51 +1254,67 @@ async def profile(
     )
 
 
-# =====================================
+# ==========================================
 # ERROR HANDLING
-# =====================================
+# ==========================================
 
-@setup.error
-async def setup_error(
-    interaction: discord.Interaction,
-    error
-):
+@bot.tree.error
+async def global_app_error(interaction, error):
+
+    original = getattr(
+        error,
+        "original",
+        error
+    )
+
+    print(
+        f"[Slash Command Error] {type(original).__name__}: {original}"
+    )
+
+    traceback.print_exception(
+        type(original),
+        original,
+        original.__traceback__
+    )
 
     if isinstance(
         error,
         app_commands.MissingPermissions
     ):
 
-        message = (
-            "ليس لديك صلاحية Manage Server "
-            "لتعديل إعدادات Bloomy."
-        )
+        text = "⛔ هذا الأمر مخصص للإدارة."
 
     else:
 
-        print(f"[Setup Error] {error}")
+        text = "حدث خطأ أثناء تنفيذ الأمر."
 
-        message = "حدث خطأ أثناء إعداد البوت."
+    try:
 
-    if interaction.response.is_done():
+        if interaction.response.is_done():
 
-        await interaction.followup.send(
-            message,
-            ephemeral=True
-        )
+            await interaction.followup.send(
+                text,
+                ephemeral=True
+            )
 
-    else:
+        else:
 
-        await interaction.response.send_message(
-            message,
-            ephemeral=True
-        )
+            await interaction.response.send_message(
+                text,
+                ephemeral=True
+            )
+
+    except discord.HTTPException:
+
+        pass
 
 
-# =====================================
-# START BOT
-# =====================================
+# ==========================================
+# START
+# ==========================================
 
 if __name__ == "__main__":
+
+    print("[Bloomy] Starting...")
 
     bot.run(Config.DISCORD_TOKEN)
