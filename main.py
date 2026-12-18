@@ -39,6 +39,7 @@ MEMORY_MODES = {
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
 active_requests = set()
+channel_locks = {}
 
 
 def guild_scope(guild_id):
@@ -131,7 +132,7 @@ async def send_channel_reply(message, text):
         await message.reply(part, mention_author=False)
 
 
-async def build_ai_response(guild_id, user_id, user_message, save_history=True):
+async def build_ai_response(guild_id, user_id, user_message, save_history=True, images=None, web_search=False, analysis_mode=False):
     language = memory.get_language(guild_id, user_id)
     dialect = get_user_setting(
         guild_id, user_id, "dialect", Config.DEFAULT_DIALECT
@@ -168,6 +169,9 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True):
         dialect=dialect,
         personality=personality,
         custom_instructions="\n\n".join(instructions),
+        images=images,
+        web_search=web_search,
+        analysis_mode=analysis_mode,
     )
 
     if save_history:
@@ -176,18 +180,34 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True):
     return response
 
 
+async def collect_image_attachments(message):
+    images = []
+    for attachment in message.attachments[:4]:
+        content_type = (attachment.content_type or "").lower()
+        if not content_type.startswith("image/"):
+            continue
+        if attachment.size > Config.MAX_IMAGE_BYTES:
+            continue
+        if content_type not in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+            continue
+        try:
+            data = await attachment.read()
+            images.append((data, content_type))
+        except (discord.HTTPException, asyncio.TimeoutError):
+            logger.warning("Could not download an image attachment")
+    return images
+
+
 async def process_ai_message(message, user_message):
     key = (message.guild.id, message.author.id)
     if key in active_requests:
-        await message.reply(
-            "لحظة، طلبك السابق لسه قيد المعالجة.",
-            mention_author=False,
-        )
+        await message.reply("طلبك السابق لا يزال قيد المعالجة، انتظر دوره.", mention_author=False)
         return
 
     active_requests.add(key)
     loading = None
     started = time.monotonic()
+    lock = channel_locks.setdefault(message.channel.id, asyncio.Lock())
     try:
         emoji = discord.utils.get(message.guild.emojis, name="loading")
         loading = emoji or "⏳"
@@ -195,38 +215,43 @@ async def process_ai_message(message, user_message):
             await message.add_reaction(loading)
         except discord.HTTPException:
             loading = None
-        # Pull a short, channel-local transcript so multiple members are understood together.
-        group_lines = []
-        active_speakers = set()
-        async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
-            if not prior.author.bot and prior.content.strip():
-                group_lines.append(f"{prior.author.display_name}: {prior.content[:700]}")
-                active_speakers.add(prior.author.id)
-        active_speakers.add(message.author.id)
-        group_lines.reverse()
-        # Group cadence applies only when multiple distinct humans are active.
-        is_group_conversation = len(active_speakers) >= 2
-        group_context = "\n".join(group_lines)
-        prompt = user_message
-        if group_context:
-            prompt = "Recent group conversation (for context only):\n" + group_context + "\n\nCurrent message from " + message.author.display_name + ": " + user_message
-        async with message.channel.typing():
-            answer = await build_ai_response(message.guild.id, message.author.id, prompt)
-        # Delay gives a natural response cadence. It is bounded, but provider outages can still prevent a reply.
-        delay = random.uniform(Config.GROUP_MIN_DELAY, Config.GROUP_MAX_DELAY) if is_group_conversation else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
-        await asyncio.sleep(max(0.0, delay - (time.monotonic() - started)))
-        sent = await message.reply(answer[:Config.DISCORD_MESSAGE_LIMIT], mention_author=False, view=ResponseActions(message.author.id, message.guild.id, user_message, personality=get_user_setting(message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY)))
-        try:
-            await message.add_reaction("💬")
-        except discord.HTTPException:
-            pass
+
+        images = await collect_image_attachments(message)
+        # Serialize generation per channel so bursts of group chat become an orderly queue.
+        async with lock:
+            group_lines = []
+            active_speakers = set()
+            async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
+                if not prior.author.bot and (prior.content.strip() or prior.attachments):
+                    body = prior.content[:500] or "[مرفق صورة]"
+                    group_lines.append(f"{prior.author.display_name}: {body}")
+                    active_speakers.add(prior.author.id)
+            active_speakers.add(message.author.id)
+            group_lines.reverse()
+            is_group = len(active_speakers) >= 2
+            prompt = user_message or ("حلّل الصورة المرفقة ووصف محتواها." if images else "مرحباً!")
+            if group_lines:
+                prompt = "سياق المحادثة الجماعية الأخيرة (للفهم فقط):\n" + "\n".join(group_lines) + "\n\nالرسالة الحالية من " + message.author.display_name + ": " + prompt
+            search_terms = ("ابحث بالويب", "ابحث في الانترنت", "ابحث في الإنترنت", "آخر الأخبار", "اخر الاخبار", "مصادر حديثة", "search the web", "look up online")
+            use_search = any(term in prompt.lower() for term in search_terms)
+            async with message.channel.typing():
+                answer = await build_ai_response(
+                    message.guild.id, message.author.id, prompt,
+                    images=images, web_search=use_search,
+                    analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
+                )
+            delay = random.uniform(Config.GROUP_MIN_DELAY, Config.GROUP_MAX_DELAY) if is_group else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
+            await asyncio.sleep(max(0.0, delay - (time.monotonic() - started)))
+            view = ResponseActions(message.author.id, message.guild.id, user_message, personality=get_user_setting(message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY))
+            await send_channel_reply(message, answer)
+            try:
+                await message.add_reaction("💬")
+            except discord.HTTPException:
+                pass
     except Exception as error:
-        logger.exception("Message processing failed: %s", error)
+        logger.exception("Message processing failed (%s)", type(error).__name__)
         try:
-            await message.reply(
-                "تعذر تنفيذ الطلب حالياً. جرّب بعد قليل.",
-                mention_author=False,
-            )
+            await message.reply("واجهت ضغطاً مؤقتاً وما قدرت أكمل طلبك. طلبك ما ضاع، جرّب إرساله مرة ثانية بعد قليل.", mention_author=False)
         except discord.HTTPException:
             pass
     finally:
@@ -311,15 +336,14 @@ async def on_message(message):
     if not (mentioned or (channel_id == message.channel.id and auto_reply)):
         return
 
-    user_text = re.sub(
-        rf"<@!?{bot.user.id}>", "", message.content
-    ).strip()
-    await process_ai_message(message, user_text or "مرحباً!")
+    user_text = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+    if user_text or message.attachments:
+        await process_ai_message(message, user_text)
 
 
 @bot.tree.command(name="chat", description="Talk with Bloomy AI")
-@app_commands.describe(message="اكتب رسالتك")
-async def chat(interaction: discord.Interaction, message: str):
+@app_commands.describe(message="اكتب رسالتك", image="ارفق صورة اختيارياً لتحليلها")
+async def chat(interaction: discord.Interaction, message: str, image: discord.Attachment = None):
     await interaction.response.defer(thinking=True)
     guild_id = interaction.guild_id or 0
     user_id = interaction.user.id
@@ -332,7 +356,10 @@ async def chat(interaction: discord.Interaction, message: str):
     active_requests.add(key)
     try:
         started = time.monotonic()
-        answer = await build_ai_response(guild_id, user_id, message)
+        images = []
+        if image and (image.content_type or "").startswith("image/") and image.size <= Config.MAX_IMAGE_BYTES:
+            images.append((await image.read(), image.content_type))
+        answer = await build_ai_response(guild_id, user_id, message, images=images)
         await asyncio.sleep(max(0.0, random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY) - (time.monotonic() - started)))
         for part in chunk_text(answer):
             await interaction.followup.send(part)
@@ -343,6 +370,55 @@ async def chat(interaction: discord.Interaction, message: str):
         )
     finally:
         active_requests.discard(key)
+
+
+@bot.tree.command(name="search", description="ابحث في الويب وأجب بمعلومات حديثة")
+@app_commands.describe(query="موضوع البحث")
+async def search_web(interaction: discord.Interaction, query: str):
+    await interaction.response.defer(thinking=True)
+    try:
+        answer = await build_ai_response(interaction.guild_id or 0, interaction.user.id,
+                                         "ابحث بالويب عن الموضوع التالي، لخص النتائج وميّز الحقائق عن عدم اليقين، واذكر المصادر والروابط التي توفرها أداة البحث: " + query,
+                                         save_history=False, web_search=True)
+        for part in chunk_text(answer):
+            await interaction.followup.send(part)
+    except Exception as exc:
+        logger.warning("/search failed: %s", type(exc).__name__)
+        await interaction.followup.send("البحث غير متاح حالياً. جرّب بعد قليل.")
+
+
+@bot.tree.command(name="analyze", description="تحليل نص أو صورة أو ملف صورة")
+@app_commands.describe(content="النص أو السؤال المطلوب تحليله", image="صورة اختيارية للتحليل")
+async def analyze(interaction: discord.Interaction, content: str, image: discord.Attachment = None):
+    await interaction.response.defer(thinking=True)
+    try:
+        images = []
+        if image:
+            if not (image.content_type or "").startswith("image/") or image.size > Config.MAX_IMAGE_BYTES:
+                await interaction.followup.send("ارفق صورة PNG أو JPG أو WEBP بحجم لا يتجاوز 8MB.", ephemeral=True)
+                return
+            images.append((await image.read(), image.content_type))
+        answer = await build_ai_response(interaction.guild_id or 0, interaction.user.id,
+                                         "حلّل بدقة واذكر الملاحظات والاستنتاجات والقيود: " + content,
+                                         save_history=False, images=images, analysis_mode=True)
+        for part in chunk_text(answer):
+            await interaction.followup.send(part)
+    except Exception as exc:
+        logger.warning("/analyze failed: %s", type(exc).__name__)
+        await interaction.followup.send("تعذّر إكمال التحليل حالياً. حاول مرة ثانية بعد قليل.")
+
+
+@bot.tree.command(name="imagine", description="إنشاء صورة من وصف نصي")
+@app_commands.describe(prompt="صف الصورة التي تريد إنشاءها")
+async def imagine(interaction: discord.Interaction, prompt: str):
+    await interaction.response.defer(thinking=True)
+    try:
+        image_bytes = await brain.generate_image(prompt)
+        file = discord.File(fp=__import__("io").BytesIO(image_bytes), filename="bloomy_image.png")
+        await interaction.followup.send(content="تم إنشاء الصورة:", file=file)
+    except Exception as exc:
+        logger.warning("/imagine failed: %s", type(exc).__name__)
+        await interaction.followup.send(str(exc) if isinstance(exc, RuntimeError) else "تعذّر إنشاء الصورة حالياً.")
 
 
 @bot.tree.command(name="setup", description="تحديد روم المحادثة التلقائية")
@@ -791,7 +867,7 @@ async def help_command(interaction: discord.Interaction):
         color=discord.Color.blurple(),
         description=(
             "**المحادثة والإعدادات**\n"
-            "`/chat` ` /profile` `/clear` `/language` `/dialect` `/memory_mode` `/ping`\n\n"
+            "`/chat` `/search` `/analyze` `/imagine` `/profile` `/clear` `/language` `/dialect` `/memory_mode` `/ping`\n\n"
             "**الشخصيات**\n"
             "`/personalities` ` /personality`\n\n"
             "**إدارة السيرفر**\n"
