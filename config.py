@@ -31,6 +31,9 @@ class Config:
     MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "24000"))
     MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "100"))
     MAX_CONCURRENT_AI_REQUESTS = int(os.getenv("MAX_CONCURRENT_AI_REQUESTS", "2"))
+    IMAGE_MODEL = os.getenv("IMAGE_MODEL", "imagen-4.0-generate-001").strip()
+    IMAGE_TIMEOUT_SECONDS = int(os.getenv("IMAGE_TIMEOUT_SECONDS", "75"))
+    MAX_IMAGE_BYTES = 8 * 1024 * 1024
     DISCORD_MESSAGE_LIMIT = 1900
 
     MEMORY_LIMITS = {
