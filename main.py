@@ -131,7 +131,7 @@ async def send_channel_reply(message, text):
         await message.reply(part, mention_author=False)
 
 
-async def build_ai_response(guild_id, user_id, user_message):
+async def build_ai_response(guild_id, user_id, user_message, save_history=True):
     language = memory.get_language(guild_id, user_id)
     dialect = get_user_setting(
         guild_id, user_id, "dialect", Config.DEFAULT_DIALECT
@@ -170,8 +170,9 @@ async def build_ai_response(guild_id, user_id, user_message):
         custom_instructions="\n\n".join(instructions),
     )
 
-    memory.add_message(guild_id, user_id, "user", user_message, personality=personality)
-    memory.add_message(guild_id, user_id, "assistant", response, personality=personality)
+    if save_history:
+        memory.add_message(guild_id, user_id, "user", user_message, personality=personality)
+        memory.add_message(guild_id, user_id, "assistant", response, personality=personality)
     return response
 
 
@@ -212,7 +213,7 @@ async def process_ai_message(message, user_message):
         async with message.channel.typing():
             answer = await build_ai_response(message.guild.id, message.author.id, prompt)
         # Delay gives a natural response cadence. It is bounded, but provider outages can still prevent a reply.
-        delay = random.uniform(Config.GROUP_MIN_DELAY, 8.0) if is_group_conversation else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
+        delay = random.uniform(Config.GROUP_MIN_DELAY, Config.GROUP_MAX_DELAY) if is_group_conversation else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
         await asyncio.sleep(max(0.0, delay - (time.monotonic() - started)))
         sent = await message.reply(answer[:Config.DISCORD_MESSAGE_LIMIT], mention_author=False, view=ResponseActions(message.author.id, message.guild.id, user_message, personality=get_user_setting(message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY)))
         try:
@@ -255,7 +256,7 @@ class ResponseActions(discord.ui.View):
     async def regenerate(self, interaction, button):
         await interaction.response.defer(thinking=True)
         try:
-            answer = await build_ai_response(self.guild_id, self.owner_id, self.original_prompt)
+            answer = await build_ai_response(self.guild_id, self.owner_id, self.original_prompt, save_history=False)
             await interaction.message.edit(content=answer[:Config.DISCORD_MESSAGE_LIMIT], view=self)
             await interaction.followup.send("تم توليد رد جديد.", ephemeral=True)
         except Exception:
