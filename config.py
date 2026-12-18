@@ -10,7 +10,12 @@ class Config:
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 
-    GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "45"))
+    GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "7"))
+    INDIVIDUAL_MIN_DELAY = 3.0
+    INDIVIDUAL_MAX_DELAY = 5.0
+    GROUP_MIN_DELAY = 5.0
+    GROUP_MAX_DELAY = 15.0
+    GROUP_CONTEXT_MESSAGES = 12
     MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "1200"))
     TEMPERATURE = float(os.getenv("TEMPERATURE", "0.8"))
 
