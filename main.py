@@ -3,6 +3,8 @@ import json
 import logging
 import re
 import traceback
+import random
+import time
 
 import discord
 from discord import app_commands
@@ -137,10 +139,8 @@ async def build_ai_response(guild_id, user_id, user_message):
     personality = get_user_setting(
         guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY
     )
-    bot_name = (
-        get_guild_setting(guild_id, "bot_custom_name", Config.BOT_NAME)
-        if guild_id else Config.BOT_NAME
-    )
+    # شخصية كل مستخدم مستقلة: اسمها هو الاسم الذي يقدّم به المساعد نفسه.
+    bot_name = personality or (get_guild_setting(guild_id, "bot_custom_name", Config.BOT_NAME) if guild_id else Config.BOT_NAME)
 
     instructions = []
     if guild_id:
@@ -158,7 +158,7 @@ async def build_ai_response(guild_id, user_id, user_message):
 
     mode = memory.get_memory_mode(guild_id, user_id)
     history_limit = MEMORY_MODES.get(mode, MEMORY_MODES["normal"])["limit"]
-    history = memory.get_history(guild_id, user_id, limit=history_limit)
+    history = memory.get_history(guild_id, user_id, limit=history_limit, personality=personality)
 
     response = await brain.generate(
         message=user_message,
@@ -170,8 +170,8 @@ async def build_ai_response(guild_id, user_id, user_message):
         custom_instructions="\n\n".join(instructions),
     )
 
-    memory.add_message(guild_id, user_id, "user", user_message)
-    memory.add_message(guild_id, user_id, "assistant", response)
+    memory.add_message(guild_id, user_id, "user", user_message, personality=personality)
+    memory.add_message(guild_id, user_id, "assistant", response, personality=personality)
     return response
 
 
@@ -185,12 +185,40 @@ async def process_ai_message(message, user_message):
         return
 
     active_requests.add(key)
+    loading = None
+    started = time.monotonic()
     try:
+        emoji = discord.utils.get(message.guild.emojis, name="loading")
+        loading = emoji or "⏳"
+        try:
+            await message.add_reaction(loading)
+        except discord.HTTPException:
+            loading = None
+        # Pull a short, channel-local transcript so multiple members are understood together.
+        group_lines = []
+        active_speakers = set()
+        async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
+            if not prior.author.bot and prior.content.strip():
+                group_lines.append(f"{prior.author.display_name}: {prior.content[:700]}")
+                active_speakers.add(prior.author.id)
+        active_speakers.add(message.author.id)
+        group_lines.reverse()
+        # Group cadence applies only when multiple distinct humans are active.
+        is_group_conversation = len(active_speakers) >= 2
+        group_context = "\n".join(group_lines)
+        prompt = user_message
+        if group_context:
+            prompt = "Recent group conversation (for context only):\n" + group_context + "\n\nCurrent message from " + message.author.display_name + ": " + user_message
         async with message.channel.typing():
-            answer = await build_ai_response(
-                message.guild.id, message.author.id, user_message
-            )
-        await send_channel_reply(message, answer)
+            answer = await build_ai_response(message.guild.id, message.author.id, prompt)
+        # Delay gives a natural response cadence. It is bounded, but provider outages can still prevent a reply.
+        delay = random.uniform(Config.GROUP_MIN_DELAY, 8.0) if is_group_conversation else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
+        await asyncio.sleep(max(0.0, delay - (time.monotonic() - started)))
+        sent = await message.reply(answer[:Config.DISCORD_MESSAGE_LIMIT], mention_author=False, view=ResponseActions(message.author.id, message.guild.id, user_message, personality=get_user_setting(message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY)))
+        try:
+            await message.add_reaction("💬")
+        except discord.HTTPException:
+            pass
     except Exception as error:
         logger.exception("Message processing failed: %s", error)
         try:
@@ -201,7 +229,41 @@ async def process_ai_message(message, user_message):
         except discord.HTTPException:
             pass
     finally:
+        if loading is not None:
+            try:
+                await message.remove_reaction(loading, bot.user)
+            except discord.HTTPException:
+                pass
         active_requests.discard(key)
+
+
+class ResponseActions(discord.ui.View):
+    def __init__(self, owner_id, guild_id, original_prompt, personality):
+        super().__init__(timeout=600)
+        self.owner_id = owner_id
+        self.guild_id = guild_id
+        self.original_prompt = original_prompt
+        self.personality = personality
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("الأزرار لصاحب المحادثة فقط.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="إعادة توليد الرد", style=discord.ButtonStyle.primary, emoji="🔄")
+    async def regenerate(self, interaction, button):
+        await interaction.response.defer(thinking=True)
+        try:
+            answer = await build_ai_response(self.guild_id, self.owner_id, self.original_prompt)
+            await interaction.message.edit(content=answer[:Config.DISCORD_MESSAGE_LIMIT], view=self)
+            await interaction.followup.send("تم توليد رد جديد.", ephemeral=True)
+        except Exception:
+            await interaction.followup.send("تعذر إعادة التوليد حالياً.", ephemeral=True)
+
+    @discord.ui.button(label="شخصياتي", style=discord.ButtonStyle.secondary, emoji="🎭")
+    async def edit_personality(self, interaction, button):
+        await interaction.response.send_message("افتح `/personalities` لتغيير شخصيتك. الشخصيات المشتركة لا يمكن تعديلها من هذا الزر.", ephemeral=True)
 
 
 class BloomyBot(commands.Bot):
@@ -268,7 +330,9 @@ async def chat(interaction: discord.Interaction, message: str):
         return
     active_requests.add(key)
     try:
+        started = time.monotonic()
         answer = await build_ai_response(guild_id, user_id, message)
+        await asyncio.sleep(max(0.0, random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY) - (time.monotonic() - started)))
         for part in chunk_text(answer):
             await interaction.followup.send(part)
     except Exception as error:
@@ -675,9 +739,8 @@ async def rename(interaction: discord.Interaction, name: str):
 
 @bot.tree.command(name="clear", description="مسح ذاكرتك المحادثية")
 async def clear(interaction: discord.Interaction):
-    memory.clear_history(
-        interaction.guild_id or 0, interaction.user.id
-    )
+    current_personality = get_user_setting(interaction.guild_id or 0, interaction.user.id, "personality", Config.DEFAULT_PERSONALITY)
+    memory.clear_history(interaction.guild_id or 0, interaction.user.id, personality=current_personality)
     await interaction.response.send_message(
         "تم مسح سجل محادثاتك المحفوظ.", ephemeral=True
     )
