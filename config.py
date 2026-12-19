@@ -7,10 +7,17 @@ load_dotenv()
 
 class Config:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
 
-    GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "7"))
+    # Separate keys can be configured for chat, image generation, and grounded search.
+    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+    IMAGE_API_KEY = os.getenv("IMAGE_API_KEY", "").strip() or GEMINI_API_KEY
+    SEARCH_API_KEY = os.getenv("SEARCH_API_KEY", "").strip() or GEMINI_API_KEY
+
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+    IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
+
+    GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "25"))
+    IMAGE_TIMEOUT_SECONDS = int(os.getenv("IMAGE_TIMEOUT_SECONDS", "90"))
     INDIVIDUAL_MIN_DELAY = 3.0
     INDIVIDUAL_MAX_DELAY = 5.0
     GROUP_MIN_DELAY = 5.0
@@ -27,21 +34,20 @@ class Config:
     DEFAULT_PERSONALITY = "Friendly"
     DEFAULT_MEMORY_MODE = "normal"
 
-    # The stored history can be large, but only this much text is sent to Gemini.
     MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "24000"))
-    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "100"))
+    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "220"))
     MAX_CONCURRENT_AI_REQUESTS = int(os.getenv("MAX_CONCURRENT_AI_REQUESTS", "2"))
-    IMAGE_MODEL = os.getenv("IMAGE_MODEL", "imagen-4.0-generate-001").strip()
-    IMAGE_TIMEOUT_SECONDS = int(os.getenv("IMAGE_TIMEOUT_SECONDS", "75"))
+    MAX_QUEUED_PER_CHANNEL = int(os.getenv("MAX_QUEUED_PER_CHANNEL", "6"))
     MAX_IMAGE_BYTES = 8 * 1024 * 1024
     DISCORD_MESSAGE_LIMIT = 1900
 
     MEMORY_LIMITS = {
-        "short": 10,
-        "normal": 50,
-        "long": 200,
-        "professional": 500,
-        "complex": 500,
+        "short": 30,
+        "normal": 80,
+        "long": 150,
+        "extra_long": 220,
+        "professional": 220,
+        "complex": 220,
     }
 
     @classmethod
@@ -53,12 +59,16 @@ class Config:
             missing.append("GEMINI_API_KEY")
         if missing:
             raise RuntimeError("Missing environment variables: " + ", ".join(missing))
-        if not cls.GEMINI_MODEL:
-            raise RuntimeError("GEMINI_MODEL cannot be empty.")
-        if cls.GEMINI_TIMEOUT_SECONDS < 1:
-            raise RuntimeError("GEMINI_TIMEOUT_SECONDS must be positive.")
+        if not cls.GEMINI_MODEL or not cls.IMAGE_MODEL:
+            raise RuntimeError("Model identifiers cannot be empty.")
+        if cls.GEMINI_TIMEOUT_SECONDS < 1 or cls.IMAGE_TIMEOUT_SECONDS < 1:
+            raise RuntimeError("Timeout values must be positive.")
         if cls.MAX_OUTPUT_TOKENS < 1:
             raise RuntimeError("MAX_OUTPUT_TOKENS must be positive.")
+        if cls.MAX_CONCURRENT_AI_REQUESTS < 1:
+            raise RuntimeError("MAX_CONCURRENT_AI_REQUESTS must be positive.")
+        if cls.MAX_QUEUED_PER_CHANNEL < 1:
+            raise RuntimeError("MAX_QUEUED_PER_CHANNEL must be positive.")
         if not 0 <= cls.TEMPERATURE <= 2:
             raise RuntimeError("TEMPERATURE must be between 0 and 2.")
         if cls.MAX_HISTORY_CHARS < 1000:
