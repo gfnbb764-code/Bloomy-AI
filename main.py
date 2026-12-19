@@ -405,8 +405,8 @@ async def _fetch_web_results(query: str):
     def _search():
         from ddgs import DDGS
         with DDGS() as ddgs:
-            return list(ddgs.text(query, max_results=5, safesearch="moderate"))
-    return await asyncio.wait_for(asyncio.to_thread(_search), timeout=18)
+            return list(ddgs.text(query, max_results=4, safesearch="moderate", backend="duckduckgo"))
+    return await asyncio.wait_for(asyncio.to_thread(_search), timeout=10)
 
 
 @bot.tree.command(name="search", description="ابحث في الويب وأجب بمعلومات حديثة")
@@ -875,10 +875,15 @@ async def rename(interaction: discord.Interaction, name: str):
 async def clear(interaction: discord.Interaction):
     # Clear across ALL personalities. The previous command only cleared the currently
     # selected personality, which made old conversations appear to survive /clear.
-    memory.clear_all_user_data(interaction.guild_id or 0, interaction.user.id)
-    remaining = memory.get_message_count(interaction.guild_id or 0, interaction.user.id)
+    guild_id = interaction.guild_id or 0
+    user_id = interaction.user.id
+    memory.clear_all_user_data(guild_id, user_id)
+    # Custom user instructions may contain facts that look like remembered information.
+    memory.delete_setting(memory.user_scope(guild_id, user_id), "instructions")
+    remaining = memory.get_message_count(guild_id, user_id)
     await interaction.response.send_message(
-        f"تم مسح كل سجلات محادثاتك في هذا السيرفر عبر جميع الشخصيات. المتبقي: {remaining} رسالة.",
+        f"تم مسح سجل محادثاتك وتعليماتك المخصصة في هذا السيرفر عبر جميع الشخصيات. "
+        f"إعدادات اللغة واللهجة والشخصية بقيت كما هي. المتبقي: {remaining} رسالة.",
         ephemeral=True,
     )
 
