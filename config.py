@@ -14,12 +14,9 @@ class Config:
     ).strip()
     CF_TIMEOUT_SECONDS = int(os.getenv("CF_TIMEOUT_SECONDS", "90"))
 
-    INDIVIDUAL_MIN_DELAY = 3.0
-    INDIVIDUAL_MAX_DELAY = 5.0
-    GROUP_MIN_DELAY = 5.0
-    GROUP_MAX_DELAY = 15.0
+    # No artificial reply delays: model/network latency is the real bottleneck.
     GROUP_CONTEXT_MESSAGES = 12
-    MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "700"))
+    MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "400"))
     TEMPERATURE = float(os.getenv("TEMPERATURE", "0.8"))
 
     BOT_NAME = os.getenv("BOT_NAME", "Bloomy AI").strip()
@@ -30,8 +27,8 @@ class Config:
     DEFAULT_PERSONALITY = "Friendly"
     DEFAULT_MEMORY_MODE = "normal"
 
-    MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "6000"))
-    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "12"))
+    MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "3000"))
+    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "8"))
     MAX_CONCURRENT_AI_REQUESTS = int(os.getenv("MAX_CONCURRENT_AI_REQUESTS", "2"))
     MAX_QUEUED_PER_CHANNEL = int(os.getenv("MAX_QUEUED_PER_CHANNEL", "6"))
     MAX_IMAGE_BYTES = 8 * 1024 * 1024
