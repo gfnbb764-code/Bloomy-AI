@@ -248,8 +248,9 @@ async def process_ai_message(message, user_message):
             prompt = user_message or ("حلّل الصورة المرفقة ووصف محتواها." if images else "مرحباً!")
             if group_lines:
                 prompt = "سياق المحادثة الجماعية الأخيرة (للفهم فقط):\n" + "\n".join(group_lines) + "\n\nالرسالة الحالية من " + message.author.display_name + ": " + prompt
-            search_terms = ("ابحث بالويب", "ابحث في الانترنت", "ابحث في الإنترنت", "آخر الأخبار", "اخر الاخبار", "مصادر حديثة", "search the web", "look up online")
-            use_search = any(term in prompt.lower() for term in search_terms)
+            # Hugging Face adapter in this release is text-chat only.
+            # Keep automatic chat requests away from the unsupported web-search path.
+            use_search = False
             async with message.channel.typing():
                 answer = await build_ai_response(
                     message.guild.id, message.author.id, prompt,
@@ -348,7 +349,7 @@ async def on_ready():
         Config.BOT_NAME,
         bot.user.id if bot.user else "unknown",
         len(bot.guilds),
-        Config.GROQ_MODEL,
+        Config.HF_MODEL,
     )
 
 
