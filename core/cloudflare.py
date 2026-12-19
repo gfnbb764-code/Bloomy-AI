@@ -1,6 +1,7 @@
 import asyncio
+import base64
 import logging
-import random
+import mimetypes
 
 from openai import AsyncOpenAI
 from config import Config
@@ -43,15 +44,17 @@ class BloomyBrain:
     }
 
     def __init__(self):
-        if not Config.HF_TOKEN:
-            raise ValueError("HF_TOKEN is missing.")
+        base_url = (
+            "https://api.cloudflare.com/client/v4/accounts/"
+            f"{Config.CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+        )
         self.client = AsyncOpenAI(
-            api_key=Config.HF_TOKEN,
-            base_url="https://router.huggingface.co/v1",
-            timeout=Config.HF_TIMEOUT_SECONDS,
+            api_key=Config.CLOUDFLARE_API_TOKEN,
+            base_url=base_url,
+            timeout=Config.CF_TIMEOUT_SECONDS,
             max_retries=0,
         )
-        self.model = Config.HF_MODEL
+        self.model = Config.CF_MODEL
         self.semaphore = asyncio.Semaphore(Config.MAX_CONCURRENT_AI_REQUESTS)
         self._closed = False
 
@@ -84,21 +87,20 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
         return messages
 
     @staticmethod
-    def _error_status(exc):
-        return f"{getattr(exc, 'status_code', '')} {getattr(exc, 'code', '')} {exc}".lower()
-
-    @staticmethod
     def _friendly_error(exc):
-        status = BloomyBrain._error_status(exc)
-        if "429" in status or "rate_limit" in status or "rate limit" in status:
-            return "وصل BloomyAI إلى حد الاستخدام المؤقت في Hugging Face Inference Providers. انتظر إعادة ضبط الحد ثم جرّب مرة ثانية."
-        if "401" in status or "authentication" in status or "invalid_api_key" in status:
-            return "مفتاح Hugging Face Inference Providers API غير صحيح أو غير مفعّل. راجع HF_TOKEN في ملف البيئة."
-        if "404" in status or "model_not_found" in status:
-            return "نموذج Hugging Face Inference Providers المحدد غير متاح لهذا الحساب أو تغيّر اسمه. راجع HF_MODEL."
-        if "413" in status or "payload too large" in status:
-            return "حجم الطلب أكبر من الحد الذي تقبله الخدمة. قلّل حجم المرفقات أو طول الرسالة."
-        return "تعذّر إكمال الطلب عبر Hugging Face Inference Providers حالياً. حاول لاحقاً أو راجع سجل الاستضافة."
+        status = str(getattr(exc, "status_code", "")).lower()
+        details = str(exc).lower()
+        if "401" in status or "authentication" in details or "invalid api key" in details:
+            return "توكن Cloudflare غير صحيح أو لا يملك صلاحية Workers AI. راجع CLOUDFLARE_API_TOKEN."
+        if "403" in status or "permission" in details:
+            return "صلاحيات توكن Cloudflare لا تسمح باستخدام Workers AI. أنشئ توكناً بصلاحية Workers AI المناسبة."
+        if "404" in status or "model" in details and "not found" in details:
+            return "الموديل غير متاح أو معرّفه غير صحيح. راجع CF_MODEL."
+        if "429" in status or "limit" in details or "quota" in details:
+            return "تم الوصول إلى حد الاستخدام أو توجد طلبات كثيرة حالياً في Cloudflare Workers AI."
+        if "402" in status or "billing" in details or "payment required" in details:
+            return "Cloudflare رفض الطلب بسبب إعدادات الفوترة أو الرصيد. راجع صفحة Workers AI Usage قبل المتابعة."
+        return "تعذّر إكمال الطلب عبر Cloudflare Workers AI حالياً. راجع سجل الاستضافة وتأكد من إعدادات الحساب."
 
     async def generate(self, message, history=None, bot_name=None, language="Arabic", dialect="Saudi",
                        personality="Friendly", custom_instructions="", images=None, web_search=False,
@@ -111,44 +113,49 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
         )
         if analysis_mode:
             system += "\nUse a structured analytical approach: identify the question, evidence, uncertainties, then conclusion."
+        if web_search:
+            raise RuntimeError("البحث المباشر بالويب غير مفعّل في هذا الإصدار.")
+        messages = [{"role": "system", "content": system}]
+        messages.extend(self.prepare_history(history))
 
-        history_messages = self.prepare_history(history)
+        if images:
+            parts = [{"type": "text", "text": message}]
+            for data, content_type in images[:4]:
+                mime = content_type or "image/jpeg"
+                encoded = base64.b64encode(data).decode("ascii")
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{encoded}"},
+                })
+            messages.append({"role": "user", "content": parts})
+        else:
+            messages.append({"role": "user", "content": message})
+
         try:
-            if web_search:
-                raise RuntimeError("البحث المباشر بالويب غير مفعّل في هذا الربط. المحادثة النصية تعمل عبر Hugging Face.")
             async with self.semaphore:
-                messages = [{"role": "system", "content": system}]
-                messages.extend(history_messages)
-                if images:
-                    raise RuntimeError("النموذج gpt-oss-120b نصّي ولا يدعم تحليل الصور عبر هذا الربط حالياً.")
-                messages.append({"role": "user", "content": message})
-                model = self.model
                 response = await asyncio.wait_for(
                     self.client.chat.completions.create(
-                        model=model,
+                        model=self.model,
                         messages=messages,
                         max_completion_tokens=Config.MAX_OUTPUT_TOKENS,
                         temperature=Config.TEMPERATURE,
                     ),
-                    timeout=Config.HF_TIMEOUT_SECONDS,
+                    timeout=Config.CF_TIMEOUT_SECONDS,
                 )
-                answer = response.choices[0].message.content if response.choices else None
-
-            if not answer or not answer.strip():
-                raise RuntimeError("Hugging Face Inference Providers returned an empty response.")
-            return answer.strip()
+            answer = response.choices[0].message.content if response.choices else None
+            if not answer or not str(answer).strip():
+                raise RuntimeError("Cloudflare Workers AI returned an empty response.")
+            return str(answer).strip()
         except asyncio.CancelledError:
             raise
         except RuntimeError:
             raise
         except Exception as exc:
-            logger.warning("Hugging Face Inference Providers request failed (%s)", type(exc).__name__)
+            logger.warning("Cloudflare Workers AI request failed (%s)", type(exc).__name__)
             raise RuntimeError(self._friendly_error(exc)) from exc
 
     async def generate_image(self, prompt):
-        raise RuntimeError(
-            "توليد الصور غير مفعّل في هذا الربط. نموذج gpt-oss-120b مخصص للمحادثات النصية."
-        )
+        raise RuntimeError("توليد الصور غير مفعّل في هذا الإصدار؛ الموديل الحالي للمحادثة وتحليل الصور.")
 
     def get_model_name(self):
         return self.model
