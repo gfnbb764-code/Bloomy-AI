@@ -12,7 +12,7 @@ from discord.ext import commands
 
 from config import Config
 from core.memory import Memory
-from core.gemini import BloomyBrain
+from core.huggingface import BloomyBrain
 
 
 logging.basicConfig(
@@ -348,7 +348,7 @@ async def on_ready():
         Config.BOT_NAME,
         bot.user.id if bot.user else "unknown",
         len(bot.guilds),
-        Config.GEMINI_MODEL,
+        Config.GROQ_MODEL,
     )
 
 
