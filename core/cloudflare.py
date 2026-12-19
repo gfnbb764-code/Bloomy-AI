@@ -142,10 +142,26 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
                     ),
                     timeout=Config.CF_TIMEOUT_SECONDS,
                 )
-            logger.info("AI inference completed in %.2fs | model=%s", time.monotonic() - started, self.model)
             answer = response.choices[0].message.content if response.choices else None
             if not answer or not str(answer).strip():
-                raise RuntimeError("Cloudflare Workers AI returned an empty response.")
+                logger.warning("Cloudflare returned an empty completion; retrying once | model=%s", self.model)
+                retry_messages = messages + [{
+                    "role": "user",
+                    "content": "أكمل بإجابة مباشرة ومختصرة على السؤال السابق."
+                }]
+                response = await asyncio.wait_for(
+                    self.client.chat.completions.create(
+                        model=self.model,
+                        messages=retry_messages,
+                        max_completion_tokens=min(Config.MAX_OUTPUT_TOKENS, 256),
+                        temperature=0.4,
+                    ),
+                    timeout=Config.CF_TIMEOUT_SECONDS,
+                )
+                answer = response.choices[0].message.content if response.choices else None
+            logger.info("AI inference completed in %.2fs | model=%s", time.monotonic() - started, self.model)
+            if not answer or not str(answer).strip():
+                raise RuntimeError("Cloudflare returned an empty response twice; check model output compatibility.")
             return str(answer).strip()
         except asyncio.CancelledError:
             raise
