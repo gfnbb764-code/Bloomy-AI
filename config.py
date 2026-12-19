@@ -7,17 +7,11 @@ load_dotenv()
 
 class Config:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+    HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 
-    # Separate keys can be configured for chat, image generation, and grounded search.
-    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-    IMAGE_API_KEY = os.getenv("IMAGE_API_KEY", "").strip() or GEMINI_API_KEY
-    SEARCH_API_KEY = os.getenv("SEARCH_API_KEY", "").strip() or GEMINI_API_KEY
+    HF_MODEL = os.getenv("HF_MODEL", "openai/gpt-oss-120b:fastest").strip()
+    HF_TIMEOUT_SECONDS = int(os.getenv("HF_TIMEOUT_SECONDS", "90"))
 
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
-    IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gemini-3.1-flash-lite-image").strip()
-
-    GEMINI_TIMEOUT_SECONDS = int(os.getenv("GEMINI_TIMEOUT_SECONDS", "25"))
-    IMAGE_TIMEOUT_SECONDS = int(os.getenv("IMAGE_TIMEOUT_SECONDS", "90"))
     INDIVIDUAL_MIN_DELAY = 3.0
     INDIVIDUAL_MAX_DELAY = 5.0
     GROUP_MIN_DELAY = 5.0
@@ -55,14 +49,14 @@ class Config:
         missing = []
         if not cls.DISCORD_TOKEN:
             missing.append("DISCORD_TOKEN")
-        if not cls.GEMINI_API_KEY:
-            missing.append("GEMINI_API_KEY")
+        if not cls.HF_TOKEN:
+            missing.append("HF_TOKEN")
         if missing:
             raise RuntimeError("Missing environment variables: " + ", ".join(missing))
-        if not cls.GEMINI_MODEL or not cls.IMAGE_MODEL:
-            raise RuntimeError("Model identifiers cannot be empty.")
-        if cls.GEMINI_TIMEOUT_SECONDS < 1 or cls.IMAGE_TIMEOUT_SECONDS < 1:
-            raise RuntimeError("Timeout values must be positive.")
+        if not cls.HF_MODEL:
+            raise RuntimeError("HF_MODEL cannot be empty.")
+        if cls.HF_TIMEOUT_SECONDS < 1:
+            raise RuntimeError("HF_TIMEOUT_SECONDS must be positive.")
         if cls.MAX_OUTPUT_TOKENS < 1:
             raise RuntimeError("MAX_OUTPUT_TOKENS must be positive.")
         if cls.MAX_CONCURRENT_AI_REQUESTS < 1:
