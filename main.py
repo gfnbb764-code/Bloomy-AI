@@ -31,15 +31,16 @@ intents.guilds = True
 intents.messages = True
 
 MEMORY_MODES = {
-    "short": {"name": "ذاكرة قصيرة", "limit": 10},
-    "normal": {"name": "ذاكرة عادية", "limit": 50},
-    "long": {"name": "ذاكرة طويلة", "limit": 200},
-    "professional": {"name": "ذاكرة معقدة احترافية", "limit": 500},
+    "short": {"name": "ذاكرة قصيرة", "limit": 30},
+    "normal": {"name": "ذاكرة عادية", "limit": 80},
+    "long": {"name": "ذاكرة طويلة", "limit": 150},
+    "extra_long": {"name": "الذاكرة الأطول", "limit": 220},
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
 active_requests = set()
 channel_locks = {}
+channel_pending = {}
 
 
 def guild_scope(guild_id):
@@ -127,17 +128,23 @@ def chunk_text(text, limit=Config.DISCORD_MESSAGE_LIMIT):
     return chunks or ["..."]
 
 
-async def send_channel_reply(message, text):
-    for part in chunk_text(text):
-        await message.reply(part, mention_author=False)
+async def send_channel_reply(message, text, view=None):
+    chunks = chunk_text(text)
+    for index, part in enumerate(chunks):
+        await message.reply(
+            part,
+            mention_author=False,
+            view=view if index == len(chunks) - 1 else None,
+        )
 
 
-async def build_ai_response(guild_id, user_id, user_message, save_history=True, images=None, web_search=False, analysis_mode=False):
+async def build_ai_response(guild_id, user_id, user_message, save_history=True, images=None,
+                            web_search=False, analysis_mode=False, personality_override=None):
     language = memory.get_language(guild_id, user_id)
     dialect = get_user_setting(
         guild_id, user_id, "dialect", Config.DEFAULT_DIALECT
     )
-    personality = get_user_setting(
+    personality = personality_override or get_user_setting(
         guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY
     )
     # شخصية كل مستخدم مستقلة: اسمها هو الاسم الذي يقدّم به المساعد نفسه.
@@ -200,10 +207,19 @@ async def collect_image_attachments(message):
 
 async def process_ai_message(message, user_message):
     key = (message.guild.id, message.author.id)
+    channel_id = message.channel.id
     if key in active_requests:
         await message.reply("طلبك السابق لا يزال قيد المعالجة، انتظر دوره.", mention_author=False)
         return
+    pending = channel_pending.get(channel_id, 0)
+    if pending >= Config.MAX_QUEUED_PER_CHANNEL:
+        await message.reply(
+            "الروم مزدحم بطلبات الذكاء الاصطناعي حالياً. انتظر قليلاً ثم أعد المحاولة.",
+            mention_author=False,
+        )
+        return
 
+    channel_pending[channel_id] = pending + 1
     active_requests.add(key)
     loading = None
     started = time.monotonic()
@@ -242,8 +258,14 @@ async def process_ai_message(message, user_message):
                 )
             delay = random.uniform(Config.GROUP_MIN_DELAY, Config.GROUP_MAX_DELAY) if is_group else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
             await asyncio.sleep(max(0.0, delay - (time.monotonic() - started)))
-            view = ResponseActions(message.author.id, message.guild.id, user_message, personality=get_user_setting(message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY))
-            await send_channel_reply(message, answer)
+            current_personality = get_user_setting(
+                message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
+            )
+            view = ResponseActions(
+                message.author.id, message.guild.id, user_message,
+                personality=current_personality,
+            )
+            await send_channel_reply(message, answer, view=view)
             try:
                 await message.add_reaction("💬")
             except discord.HTTPException:
@@ -261,6 +283,11 @@ async def process_ai_message(message, user_message):
             except discord.HTTPException:
                 pass
         active_requests.discard(key)
+        remaining = max(0, channel_pending.get(channel_id, 1) - 1)
+        if remaining:
+            channel_pending[channel_id] = remaining
+        else:
+            channel_pending.pop(channel_id, None)
 
 
 class ResponseActions(discord.ui.View):
@@ -281,7 +308,10 @@ class ResponseActions(discord.ui.View):
     async def regenerate(self, interaction, button):
         await interaction.response.defer(thinking=True)
         try:
-            answer = await build_ai_response(self.guild_id, self.owner_id, self.original_prompt, save_history=False)
+            answer = await build_ai_response(
+                self.guild_id, self.owner_id, self.original_prompt,
+                save_history=False, personality_override=self.personality,
+            )
             await interaction.message.edit(content=answer[:Config.DISCORD_MESSAGE_LIMIT], view=self)
             await interaction.followup.send("تم توليد رد جديد.", ephemeral=True)
         except Exception:
@@ -739,10 +769,10 @@ async def personality(interaction: discord.Interaction, name: str):
 
 @bot.tree.command(name="memory_mode", description="تغيير نوع الذاكرة")
 @app_commands.choices(mode=[
-    app_commands.Choice(name="ذاكرة قصيرة", value="short"),
-    app_commands.Choice(name="ذاكرة عادية", value="normal"),
-    app_commands.Choice(name="ذاكرة طويلة", value="long"),
-    app_commands.Choice(name="ذاكرة معقدة احترافية", value="professional"),
+    app_commands.Choice(name="ذاكرة قصيرة (30)", value="short"),
+    app_commands.Choice(name="ذاكرة عادية (80)", value="normal"),
+    app_commands.Choice(name="ذاكرة طويلة (150)", value="long"),
+    app_commands.Choice(name="الذاكرة الأطول (220)", value="extra_long"),
 ])
 async def memory_mode(interaction: discord.Interaction, mode: app_commands.Choice[str]):
     guild_id = interaction.guild_id or 0
@@ -848,7 +878,10 @@ async def profile(interaction: discord.Interaction):
     )
     embed.add_field(
         name="الرسائل المحفوظة",
-        value=str(memory.get_message_count(guild_id, user_id)),
+        value=str(memory.get_message_count(
+            guild_id, user_id,
+            personality=get_user_setting(guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY),
+        )),
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
