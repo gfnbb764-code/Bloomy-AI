@@ -7,10 +7,12 @@ load_dotenv()
 
 class Config:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-    HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
-
-    HF_MODEL = os.getenv("HF_MODEL", "openai/gpt-oss-120b:fastest").strip()
-    HF_TIMEOUT_SECONDS = int(os.getenv("HF_TIMEOUT_SECONDS", "90"))
+    CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    CF_MODEL = os.getenv(
+        "CF_MODEL", "@cf/google/gemma-4-26b-a4b-it"
+    ).strip()
+    CF_TIMEOUT_SECONDS = int(os.getenv("CF_TIMEOUT_SECONDS", "90"))
 
     INDIVIDUAL_MIN_DELAY = 3.0
     INDIVIDUAL_MAX_DELAY = 5.0
@@ -36,33 +38,24 @@ class Config:
     DISCORD_MESSAGE_LIMIT = 1900
 
     MEMORY_LIMITS = {
-        "short": 30,
-        "normal": 80,
-        "long": 150,
-        "extra_long": 220,
-        "professional": 220,
-        "complex": 220,
+        "short": 30, "normal": 80, "long": 150,
+        "extra_long": 220, "professional": 220, "complex": 220,
     }
 
     @classmethod
     def validate(cls):
         missing = []
-        if not cls.DISCORD_TOKEN:
-            missing.append("DISCORD_TOKEN")
-        if not cls.HF_TOKEN:
-            missing.append("HF_TOKEN")
+        for name in ("DISCORD_TOKEN", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
+            if not getattr(cls, name):
+                missing.append(name)
         if missing:
             raise RuntimeError("Missing environment variables: " + ", ".join(missing))
-        if not cls.HF_MODEL:
-            raise RuntimeError("HF_MODEL cannot be empty.")
-        if cls.HF_TIMEOUT_SECONDS < 1:
-            raise RuntimeError("HF_TIMEOUT_SECONDS must be positive.")
-        if cls.MAX_OUTPUT_TOKENS < 1:
-            raise RuntimeError("MAX_OUTPUT_TOKENS must be positive.")
-        if cls.MAX_CONCURRENT_AI_REQUESTS < 1:
-            raise RuntimeError("MAX_CONCURRENT_AI_REQUESTS must be positive.")
-        if cls.MAX_QUEUED_PER_CHANNEL < 1:
-            raise RuntimeError("MAX_QUEUED_PER_CHANNEL must be positive.")
+        if not cls.CF_MODEL:
+            raise RuntimeError("CF_MODEL cannot be empty.")
+        if cls.CF_TIMEOUT_SECONDS < 1 or cls.MAX_OUTPUT_TOKENS < 1:
+            raise RuntimeError("Timeout and output token limit must be positive.")
+        if cls.MAX_CONCURRENT_AI_REQUESTS < 1 or cls.MAX_QUEUED_PER_CHANNEL < 1:
+            raise RuntimeError("Concurrency and queue limits must be positive.")
         if not 0 <= cls.TEMPERATURE <= 2:
             raise RuntimeError("TEMPERATURE must be between 0 and 2.")
         if cls.MAX_HISTORY_CHARS < 1000:
