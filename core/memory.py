@@ -5,24 +5,24 @@ from config import Config
 
 
 class Memory:
+    # Each personality has its own independent conversation history.
     MEMORY_MODES = {
-        "short": 10,
-        "normal": 50,
-        "long": 200,
-        "professional": 500,
-        "complex": 500,
+        "short": 30,
+        "normal": 80,
+        "long": 150,
+        "extra_long": 220,
+        # Backwards-compatible names used by older saved settings.
+        "professional": 220,
+        "complex": 220,
     }
 
     def __init__(self):
         directory = os.path.dirname(Config.DATABASE_PATH)
         if directory:
             os.makedirs(directory, exist_ok=True)
-
         self.lock = threading.RLock()
         self.connection = sqlite3.connect(
-            Config.DATABASE_PATH,
-            check_same_thread=False,
-            timeout=30,
+            Config.DATABASE_PATH, check_same_thread=False, timeout=30
         )
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -44,10 +44,8 @@ class Memory:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     personality TEXT NOT NULL DEFAULT '__default__'
                 );
-
                 CREATE INDEX IF NOT EXISTS idx_messages_user
-                ON messages(guild_id, user_id, id);
-
+                    ON messages(guild_id, user_id, id);
                 CREATE TABLE IF NOT EXISTS settings (
                     scope TEXT NOT NULL,
                     setting_key TEXT NOT NULL,
@@ -55,11 +53,18 @@ class Memory:
                     PRIMARY KEY(scope, setting_key)
                 );
             """)
-            # Safe migration for existing databases.
-            columns = {row[1] for row in self.connection.execute("PRAGMA table_info(messages)")}
+            columns = {
+                row[1]
+                for row in self.connection.execute("PRAGMA table_info(messages)")
+            }
             if "personality" not in columns:
-                self.connection.execute("ALTER TABLE messages ADD COLUMN personality TEXT NOT NULL DEFAULT '__default__'")
-            self.connection.execute("CREATE INDEX IF NOT EXISTS idx_messages_personality ON messages(guild_id, user_id, personality, id)")
+                self.connection.execute(
+                    "ALTER TABLE messages ADD COLUMN personality TEXT NOT NULL DEFAULT '__default__'"
+                )
+            self.connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_messages_personality
+                ON messages(guild_id, user_id, personality, id)
+            """)
             self.connection.commit()
 
     @staticmethod
@@ -106,13 +111,14 @@ class Memory:
             return {r["setting_key"]: r["setting_value"] for r in rows}
 
     def get_memory_mode(self, guild_id, user_id):
-        user_scope = self.user_scope(guild_id, user_id)
-        guild_scope = self.guild_scope(guild_id)
-        mode = self.get_setting(user_scope, "memory_mode")
+        mode = self.get_setting(self.user_scope(guild_id, user_id), "memory_mode")
         if not mode:
             mode = self.get_setting(
-                guild_scope, "memory_mode", Config.DEFAULT_MEMORY_MODE
+                self.guild_scope(guild_id), "memory_mode", Config.DEFAULT_MEMORY_MODE
             )
+        # Old stored values remain valid and resolve to the new 220-message tier.
+        if mode in ("professional", "complex"):
+            return "extra_long"
         return mode if mode in self.MEMORY_MODES else Config.DEFAULT_MEMORY_MODE
 
     def set_memory_mode(self, guild_id, user_id, mode):
@@ -129,22 +135,24 @@ class Memory:
         content = str(content).strip()
         if not content:
             return
-
+        personality = str(personality or "__default__")
         limit = self.get_memory_limit(guild_id, user_id)
         with self.lock:
             try:
                 self.connection.execute("""
                     INSERT INTO messages(guild_id, user_id, role, content, personality)
                     VALUES(?, ?, ?, ?, ?)
-                """, (int(guild_id), int(user_id), role, content, str(personality or "__default__")))
+                """, (int(guild_id), int(user_id), role, content, personality))
                 self.connection.execute("""
                     DELETE FROM messages
-                    WHERE guild_id=? AND user_id=? AND personality=? AND id NOT IN (
+                    WHERE guild_id=? AND user_id=? AND personality=?
+                    AND id NOT IN (
                         SELECT id FROM messages
                         WHERE guild_id=? AND user_id=? AND personality=?
                         ORDER BY id DESC LIMIT ?
                     )
-                """, (int(guild_id), int(user_id), str(personality or "__default__"), int(guild_id), int(user_id), str(personality or "__default__"), limit))
+                """, (int(guild_id), int(user_id), personality,
+                      int(guild_id), int(user_id), personality, limit))
                 self.connection.commit()
             except Exception:
                 self.connection.rollback()
@@ -161,29 +169,39 @@ class Memory:
                 ORDER BY id DESC LIMIT ?
             """, (int(guild_id), int(user_id), str(personality or "__default__"), limit)).fetchall()
         rows.reverse()
-        return [{"role": r["role"], "content": r["content"]} for r in rows]
+        return [{"role": row["role"], "content": row["content"]} for row in rows]
 
     def clear_history(self, guild_id, user_id, personality=None):
         with self.lock:
             if personality is None:
-                self.connection.execute("DELETE FROM messages WHERE guild_id=? AND user_id=?", (int(guild_id), int(user_id)))
+                self.connection.execute(
+                    "DELETE FROM messages WHERE guild_id=? AND user_id=?",
+                    (int(guild_id), int(user_id)),
+                )
             else:
-                self.connection.execute("DELETE FROM messages WHERE guild_id=? AND user_id=? AND personality=?", (int(guild_id), int(user_id), str(personality)))
+                self.connection.execute(
+                    "DELETE FROM messages WHERE guild_id=? AND user_id=? AND personality=?",
+                    (int(guild_id), int(user_id), str(personality)),
+                )
             self.connection.commit()
 
     def get_message_count(self, guild_id, user_id, personality=None):
         with self.lock:
             if personality is None:
-                row = self.connection.execute("SELECT COUNT(*) AS n FROM messages WHERE guild_id=? AND user_id=?", (int(guild_id), int(user_id))).fetchone()
+                row = self.connection.execute(
+                    "SELECT COUNT(*) AS n FROM messages WHERE guild_id=? AND user_id=?",
+                    (int(guild_id), int(user_id)),
+                ).fetchone()
             else:
-                row = self.connection.execute("SELECT COUNT(*) AS n FROM messages WHERE guild_id=? AND user_id=? AND personality=?", (int(guild_id), int(user_id), str(personality))).fetchone()
+                row = self.connection.execute(
+                    "SELECT COUNT(*) AS n FROM messages WHERE guild_id=? AND user_id=? AND personality=?",
+                    (int(guild_id), int(user_id), str(personality)),
+                ).fetchone()
             return int(row["n"])
 
     def get_language(self, guild_id, user_id):
         return self.get_setting(
-            self.user_scope(guild_id, user_id),
-            "language",
-            Config.DEFAULT_LANGUAGE,
+            self.user_scope(guild_id, user_id), "language", Config.DEFAULT_LANGUAGE
         )
 
     def set_language(self, guild_id, user_id, language):
