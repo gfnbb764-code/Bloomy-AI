@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import mimetypes
+import time
 
 from openai import AsyncOpenAI
 from config import Config
@@ -113,8 +114,6 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
         )
         if analysis_mode:
             system += "\nUse a structured analytical approach: identify the question, evidence, uncertainties, then conclusion."
-        if web_search:
-            raise RuntimeError("البحث المباشر بالويب غير مفعّل في هذا الإصدار.")
         messages = [{"role": "system", "content": system}]
         messages.extend(self.prepare_history(history))
 
@@ -132,6 +131,7 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
             messages.append({"role": "user", "content": message})
 
         try:
+            started = time.monotonic()
             async with self.semaphore:
                 response = await asyncio.wait_for(
                     self.client.chat.completions.create(
@@ -142,6 +142,7 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
                     ),
                     timeout=Config.CF_TIMEOUT_SECONDS,
                 )
+            logger.info("AI inference completed in %.2fs | model=%s", time.monotonic() - started, self.model)
             answer = response.choices[0].message.content if response.choices else None
             if not answer or not str(answer).strip():
                 raise RuntimeError("Cloudflare Workers AI returned an empty response.")
