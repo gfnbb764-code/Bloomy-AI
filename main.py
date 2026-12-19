@@ -3,8 +3,6 @@ import json
 import logging
 import re
 import traceback
-import random
-import time
 
 import discord
 from discord import app_commands
@@ -147,8 +145,8 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True, 
     personality = personality_override or get_user_setting(
         guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY
     )
-    # شخصية كل مستخدم مستقلة: اسمها هو الاسم الذي يقدّم به المساعد نفسه.
-    bot_name = personality or (get_guild_setting(guild_id, "bot_custom_name", Config.BOT_NAME) if guild_id else Config.BOT_NAME)
+    # The bot name is independent from the selected response personality.
+    bot_name = get_guild_setting(guild_id, "bot_custom_name", Config.BOT_NAME) if guild_id else Config.BOT_NAME
 
     instructions = []
     if guild_id:
@@ -222,7 +220,6 @@ async def process_ai_message(message, user_message):
     channel_pending[channel_id] = pending + 1
     active_requests.add(key)
     loading = None
-    started = time.monotonic()
     lock = channel_locks.setdefault(message.channel.id, asyncio.Lock())
     try:
         emoji = discord.utils.get(message.guild.emojis, name="loading")
@@ -244,12 +241,10 @@ async def process_ai_message(message, user_message):
                     active_speakers.add(prior.author.id)
             active_speakers.add(message.author.id)
             group_lines.reverse()
-            is_group = len(active_speakers) >= 2
             prompt = user_message or ("حلّل الصورة المرفقة ووصف محتواها." if images else "مرحباً!")
             if group_lines:
                 prompt = "سياق المحادثة الجماعية الأخيرة (للفهم فقط):\n" + "\n".join(group_lines) + "\n\nالرسالة الحالية من " + message.author.display_name + ": " + prompt
-            # Hugging Face adapter in this release is text-chat only.
-            # Keep automatic chat requests away from the unsupported web-search path.
+            # Automatic chat stays on the configured chat model; web search is a separate provider.
             use_search = False
             async with message.channel.typing():
                 answer = await build_ai_response(
@@ -257,8 +252,6 @@ async def process_ai_message(message, user_message):
                     images=images, web_search=use_search,
                     analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
                 )
-            delay = random.uniform(Config.GROUP_MIN_DELAY, Config.GROUP_MAX_DELAY) if is_group else random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY)
-            await asyncio.sleep(max(0.0, delay - (time.monotonic() - started)))
             current_personality = get_user_setting(
                 message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
             )
@@ -386,12 +379,10 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
         return
     active_requests.add(key)
     try:
-        started = time.monotonic()
         images = []
         if image and (image.content_type or "").startswith("image/") and image.size <= Config.MAX_IMAGE_BYTES:
             images.append((await image.read(), image.content_type))
         answer = await build_ai_response(guild_id, user_id, message, images=images)
-        await asyncio.sleep(max(0.0, random.uniform(Config.INDIVIDUAL_MIN_DELAY, Config.INDIVIDUAL_MAX_DELAY) - (time.monotonic() - started)))
         for part in chunk_text(answer):
             await interaction.followup.send(part)
     except Exception as error:
@@ -789,7 +780,7 @@ async def memory_mode(interaction: discord.Interaction, mode: app_commands.Choic
 @bot.tree.command(name="language", description="تغيير لغة ردود Bloomy")
 @app_commands.choices(language=[
     app_commands.Choice(name=name, value=name)
-    for name in BloomyBrain.LANGUAGES.keys()
+    for name in list(BloomyBrain.LANGUAGES.keys())[:25]
 ])
 async def language(interaction: discord.Interaction, language: app_commands.Choice[str]):
     guild_id = interaction.guild_id or 0
@@ -861,7 +852,8 @@ async def profile(interaction: discord.Interaction):
     mode = memory.get_memory_mode(guild_id, user_id)
     embed = discord.Embed(
         title="🌸 ملف Bloomy AI",
-        color=discord.Color.blurple(),
+        description="إعداداتك الشخصية في هذا السيرفر.",
+        color=discord.Color.from_rgb(153, 102, 255),
     )
     embed.add_field(
         name="اللغة", value=memory.get_language(guild_id, user_id)
@@ -884,6 +876,7 @@ async def profile(interaction: discord.Interaction):
             personality=get_user_setting(guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY),
         )),
     )
+    embed.set_footer(text="تُطبّق إعداداتك على محادثاتك القادمة.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -894,21 +887,100 @@ async def ping(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="help", description="عرض أوامر Bloomy")
+@bot.tree.command(name="help", description="عرض دليل أوامر Bloomy")
 async def help_command(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="🌸 أوامر Bloomy AI",
-        color=discord.Color.blurple(),
+        title="🌸 Bloomy AI | مركز المساعدة",
         description=(
-            "**المحادثة والإعدادات**\n"
-            "`/chat` `/search` `/analyze` `/imagine` `/profile` `/clear` `/language` `/dialect` `/memory_mode` `/ping`\n\n"
-            "**الشخصيات**\n"
-            "`/personalities` ` /personality`\n\n"
-            "**إدارة السيرفر**\n"
-            "`/setup` `/rename` `/server_instructions`\n\n"
-            "استخدم `/personalities` لفتح لوحة الشخصيات التفاعلية."
+            "مساعد متعدد اللغات مع ذاكرة وشخصيات وتحليل صور.\n"
+            "اللغة الافتراضية **تلقائية**: يرد بنفس لغة رسالتك."
         ),
+        color=discord.Color.from_rgb(153, 102, 255),
     )
+    embed.add_field(
+        name="💬 المحادثة",
+        value="`/chat` محادثة مباشرة\n`/analyze` تحليل نص أو صورة\n`/translate` ترجمة\n`/summarize` تلخيص",
+        inline=False,
+    )
+    embed.add_field(
+        name="⚙️ التخصيص",
+        value="`/personalities` الشخصيات\n`/language` اللغة\n`/dialect` اللهجة\n`/memory_mode` حجم الذاكرة\n`/profile` ملفك\n`/clear` مسح الذاكرة",
+        inline=False,
+    )
+    embed.add_field(
+        name="🛠️ الإدارة والتشخيص",
+        value="`/setup` إعداد روم البوت\n`/server_instructions` تعليمات السيرفر\n`/rename` تغيير الاسم\n`/status` حالة الخدمة\n`/ping` سرعة Discord",
+        inline=False,
+    )
+    embed.set_footer(text=f"Bloomy AI • {Config.CF_MODEL}")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="translate", description="ترجمة نص إلى اللغة التي تحددها")
+@app_commands.describe(text="النص المراد ترجمته", target_language="اللغة المطلوبة")
+async def translate(interaction: discord.Interaction, text: str, target_language: str):
+    await interaction.response.defer(thinking=True)
+    if len(text) > 5000 or len(target_language) > 60:
+        await interaction.followup.send("النص طويل جداً أو اسم اللغة غير صالح.", ephemeral=True)
+        return
+    prompt = (
+        f"ترجم النص التالي إلى {target_language}. حافظ على المعنى والنبرة والتنسيق. "
+        "لا تضف شرحاً أو مقدمة، وإذا كان النص أصلاً باللغة المطلوبة فأخبرني باختصار.\n\n"
+        f"{text}"
+    )
+    try:
+        answer = await build_ai_response(
+            interaction.guild_id or 0, interaction.user.id, prompt,
+            save_history=False, personality_override="Professional"
+        )
+        for part in chunk_text(answer):
+            await interaction.followup.send(part)
+    except Exception:
+        logger.exception("/translate failed")
+        await interaction.followup.send("تعذرت الترجمة حالياً.")
+
+
+@bot.tree.command(name="summarize", description="تلخيص نص طويل بوضوح")
+@app_commands.describe(text="النص المراد تلخيصه", style="شكل التلخيص")
+@app_commands.choices(style=[
+    app_commands.Choice(name="مختصر", value="مختصر في نقاط"),
+    app_commands.Choice(name="مفصل", value="مفصل مع أهم التفاصيل"),
+    app_commands.Choice(name="نقاط رئيسية", value="نقاط رئيسية فقط"),
+])
+async def summarize(interaction: discord.Interaction, text: str,
+                    style: str = "مختصر في نقاط"):
+    await interaction.response.defer(thinking=True)
+    if len(text) > 5000:
+        await interaction.followup.send("النص يتجاوز الحد المسموح وهو 5000 حرف.", ephemeral=True)
+        return
+    style_text = style or "واضح ومتوازن"
+    prompt = (
+        f"لخّص النص التالي بأسلوب {style_text}. حافظ على الحقائق والأرقام والأسماء، "
+        "ولا تضف معلومات غير موجودة في النص.\n\n" + text
+    )
+    try:
+        answer = await build_ai_response(
+            interaction.guild_id or 0, interaction.user.id, prompt,
+            save_history=False, personality_override="Analyst"
+        )
+        for part in chunk_text(answer):
+            await interaction.followup.send(part)
+    except Exception:
+        logger.exception("/summarize failed")
+        await interaction.followup.send("تعذر تلخيص النص حالياً.")
+
+
+@bot.tree.command(name="status", description="فحص حالة Bloomy وخدمة الذكاء الاصطناعي")
+async def status(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="🌸 Bloomy AI | حالة النظام",
+        color=discord.Color.green(),
+        description="البوت متصل بـ Discord. هذا الفحص لا يرسل طلباً مدفوعاً إلى الموديل.",
+    )
+    embed.add_field(name="Discord Gateway", value=f"متصل • {round(bot.latency * 1000)}ms", inline=True)
+    embed.add_field(name="الموديل", value=f"`{Config.CF_MODEL}`", inline=False)
+    embed.add_field(name="الذاكرة", value="SQLite • مفعّلة", inline=True)
+    embed.add_field(name="اللغات", value="كشف تلقائي + لغات متعددة", inline=True)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
