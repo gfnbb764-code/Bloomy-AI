@@ -185,6 +185,15 @@ class Memory:
                 )
             self.connection.commit()
 
+    def clear_all_user_data(self, guild_id, user_id):
+        """Delete every saved conversation for this user in this server, across personalities."""
+        with self.lock:
+            self.connection.execute(
+                "DELETE FROM messages WHERE guild_id=? AND user_id=?",
+                (int(guild_id), int(user_id)),
+            )
+            self.connection.commit()
+
     def get_message_count(self, guild_id, user_id, personality=None):
         with self.lock:
             if personality is None:
