@@ -400,8 +400,6 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
         active_requests.discard(key)
 
 
-@bot.tree.command(name="search", description="ابحث في الويب وأجب بمعلومات حديثة")
-@app_commands.describe(query="موضوع البحث")
 async def _fetch_web_results(query: str):
     """Fetch a small set of public web search results without blocking Discord's event loop."""
     def _search():
@@ -411,6 +409,8 @@ async def _fetch_web_results(query: str):
     return await asyncio.wait_for(asyncio.to_thread(_search), timeout=18)
 
 
+@bot.tree.command(name="search", description="ابحث في الويب وأجب بمعلومات حديثة")
+@app_commands.describe(query="موضوع البحث")
 async def search_web(interaction: discord.Interaction, query: str):
     await interaction.response.defer(thinking=True)
     try:
