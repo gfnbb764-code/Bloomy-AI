@@ -402,17 +402,46 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
 
 @bot.tree.command(name="search", description="ابحث في الويب وأجب بمعلومات حديثة")
 @app_commands.describe(query="موضوع البحث")
+async def _fetch_web_results(query: str):
+    """Fetch a small set of public web search results without blocking Discord's event loop."""
+    def _search():
+        from ddgs import DDGS
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, max_results=5, safesearch="moderate"))
+    return await asyncio.wait_for(asyncio.to_thread(_search), timeout=18)
+
+
 async def search_web(interaction: discord.Interaction, query: str):
     await interaction.response.defer(thinking=True)
     try:
-        answer = await build_ai_response(interaction.guild_id or 0, interaction.user.id,
-                                         "ابحث بالويب عن الموضوع التالي، لخص النتائج وميّز الحقائق عن عدم اليقين، واذكر المصادر والروابط التي توفرها أداة البحث: " + query,
-                                         save_history=False, web_search=True)
+        results = await _fetch_web_results(query)
+        if not results:
+            await interaction.followup.send("ما لقيت نتائج مناسبة. جرّب صياغة بحث مختلفة.")
+            return
+        formatted = []
+        for i, item in enumerate(results, 1):
+            title = str(item.get("title", "بدون عنوان"))[:240]
+            body = str(item.get("body", ""))[:900]
+            url = str(item.get("href", ""))[:500]
+            formatted.append(f"[{i}] {title}\n{body}\nالمصدر: {url}")
+        source_text = "\n\n".join(formatted)
+        prompt = (
+            "أجب عن سؤال المستخدم اعتماداً على نتائج البحث التالية فقط قدر الإمكان. "
+            "اكتب بلغة المستخدم، لخّص المعلومات بوضوح، لا تخترع حقائق، "
+            "وضع روابط المصادر كما هي في نهاية الإجابة. إذا كانت النتائج غير كافية فقل ذلك.\n\n"
+            f"سؤال البحث: {query}\n\nنتائج الويب:\n{source_text}"
+        )
+        answer = await build_ai_response(
+            interaction.guild_id or 0, interaction.user.id, prompt,
+            save_history=False, web_search=False,
+        )
         for part in chunk_text(answer):
             await interaction.followup.send(part)
+    except asyncio.TimeoutError:
+        await interaction.followup.send("تأخر محرك البحث. جرّب مرة ثانية بعد قليل.")
     except Exception as exc:
-        logger.warning("/search failed: %s", type(exc).__name__)
-        await interaction.followup.send("البحث غير متاح حالياً. جرّب بعد قليل.")
+        logger.exception("/search failed (%s)", type(exc).__name__)
+        await interaction.followup.send("تعذر البحث حالياً. قد يكون محرك البحث قيّد الطلبات مؤقتاً.")
 
 
 @bot.tree.command(name="analyze", description="تحليل نص أو صورة أو ملف صورة")
@@ -844,10 +873,13 @@ async def rename(interaction: discord.Interaction, name: str):
 
 @bot.tree.command(name="clear", description="مسح ذاكرتك المحادثية")
 async def clear(interaction: discord.Interaction):
-    current_personality = get_user_setting(interaction.guild_id or 0, interaction.user.id, "personality", Config.DEFAULT_PERSONALITY)
-    memory.clear_history(interaction.guild_id or 0, interaction.user.id, personality=current_personality)
+    # Clear across ALL personalities. The previous command only cleared the currently
+    # selected personality, which made old conversations appear to survive /clear.
+    memory.clear_all_user_data(interaction.guild_id or 0, interaction.user.id)
+    remaining = memory.get_message_count(interaction.guild_id or 0, interaction.user.id)
     await interaction.response.send_message(
-        "تم مسح سجل محادثاتك المحفوظ.", ephemeral=True
+        f"تم مسح كل سجلات محادثاتك في هذا السيرفر عبر جميع الشخصيات. المتبقي: {remaining} رسالة.",
+        ephemeral=True,
     )
 
 
