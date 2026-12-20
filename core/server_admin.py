@@ -12,13 +12,56 @@ Safety model:
 - Ambiguous targets ask for clarification; never guess-delete.
 Kick/ban/timeout are intentionally not implemented.
 """
+import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
 
 logger = logging.getLogger("BloomyAI")
 
-DESTRUCTIVE = {"delete_channel", "delete_category", "delete_role", "rename_server"}
+DESTRUCTIVE = {"delete_channel", "delete_category", "delete_role", "rename_server",
+               "build_server"}
+
+# Batch builder caps + pacing (tests set BUILD_DELAY_SECONDS = 0).
+MAX_BUILD_CATEGORIES = 8
+MAX_BUILD_CHANNELS = 30
+MAX_BUILD_ROLES = 15
+BUILD_DELAY_SECONDS = 0.3
+
+# Deterministic Arabic gaming/community template. Channels are
+# (name, is_voice); roles are (name, color) and get NO permissions.
+SERVER_TEMPLATE = {
+    "categories": [
+        ("🛠️・『الأوامر』", [("📜・الأوامر-العامة", False),
+                              ("⚙️・أوامر-الأدمن", False),
+                              ("🎲・الأوامر-المساعدة", False)]),
+        ("👋・『الترحيب』", [("👋・الترحيب", False),
+                              ("📢・الإعلانات", False),
+                              ("📜・القوانين", False)]),
+        ("💬・『التواصل』", [("💬・العام", False),
+                              ("🖼️・الميديا", False),
+                              ("😂・الميمز", False),
+                              ("🔊・صوتي-عام", True)]),
+        ("🎮・『الألعاب』", [("🎮・الألعاب", False),
+                              ("🏆・البطولات", False),
+                              ("🔊・صوتي-الألعاب", True)]),
+        ("🎧・『الصوتيات』", [("🔊・صوتي-١", True),
+                               ("🔊・صوتي-٢", True),
+                               ("🎵・الموسيقى", True)]),
+        ("🛡️・『الإدارة』", [("🛡️・الإدارة", False),
+                              ("📋・السجلات", False),
+                              ("🚨・التقارير", False)]),
+    ],
+    "roles": [
+        ("👑・المالك", 0xF1C40F),
+        ("🛡️・الأدمن", 0xE74C3C),
+        ("⚔️・المشرف", 0xE67E22),
+        ("💎・VIP", 0x9B59B6),
+        ("🎮・لاعب", 0x3498DB),
+        ("🌟・عضو-مميز", 0xE91E63),
+        ("👋・عضو", 0x2ECC71),
+    ],
+}
 
 COLORS = {
     "احمر": 0xE74C3C, "أحمر": 0xE74C3C, "red": 0xE74C3C,
@@ -61,6 +104,131 @@ class ServerResult:
     message: str
     action: ServerAction = None
     description: str = ""     # human description for confirmation prompt
+
+
+# ------------------------------------------------------------- batch builder
+def build_server_plan():
+    """Concrete capped plan from the template (fresh copies)."""
+    categories = [(name, list(channels))
+                  for name, channels in SERVER_TEMPLATE["categories"]]
+    roles = list(SERVER_TEMPLATE["roles"])
+    categories = categories[:MAX_BUILD_CATEGORIES]
+    total = 0
+    trimmed = []
+    for name, channels in categories:
+        keep = channels[:max(0, MAX_BUILD_CHANNELS - total)]
+        total += len(keep)
+        trimmed.append((name, keep))
+    return {"categories": trimmed, "roles": roles[:MAX_BUILD_ROLES]}
+
+
+def plan_counts(plan):
+    channels = sum(len(chs) for _, chs in plan["categories"])
+    return len(plan["categories"]), channels, len(plan["roles"])
+
+
+def format_server_plan(plan):
+    cats, chans, roles = plan_counts(plan)
+    lines = [
+        "🏗️ ذي خطتي لبناء السيرفر، ما نفّذت شي لسى:",
+        f"• {cats} كاتقوري، {chans} روم، {roles} رتبة (بدون صلاحيات خطيرة)",
+    ]
+    for cat_name, channels in plan["categories"]:
+        names = "، ".join(name for name, _ in channels)
+        lines.append(f"**{cat_name}**: {names}")
+    lines.append("**الرتب:** " + "، ".join(name for name, _ in plan["roles"]))
+    lines.append("الموجود بنفس الاسم بيتخطّى وما يتكرر.")
+    return "\n".join(lines)
+
+
+_BUILDER_PATTERNS = [
+    # «اصنع كل شي» / «انت اصنع كل شيء» / «جهز السيرفر كامل»
+    re.compile(r"(?:اصنع|صنع|سو|سوي|انشئ|انشي|اعمل|جهز|رتب|نظم|ابن|ابني)"
+               r"\s+(?:لي\s+)?(?:كل\s*(?:شي|شيء|شئ)|السيرفر\s+كامل|"
+               r"سيرفر\s+كامل|كل\s+السيرفر)", re.I),
+    # «رتب السيرفر» / «نظم لي سيرفري»
+    re.compile(r"(?:رتب|نظم|جهز|طور|طوّر)\s+(?:لي\s+)?(?:السيرفر|سيرفري|سيرفر)", re.I),
+    re.compile(r"\b(?:build|set\s*up|organize)\s+(?:the\s+|my\s+)?"
+               r"(?:whole\s+)?server\b", re.I),
+]
+_PLURAL_GROUPS = [
+    re.compile(r"رومات|قنوات|channels|rooms", re.I),
+    re.compile(r"رتب|رولات|roles", re.I),
+    re.compile(r"كاتقوري|كاتقوريات|كاتيجوري|أقسام|اقسام|categories", re.I),
+]
+
+
+def is_server_builder_request(text):
+    """Multi-action build request («اصنع رومات كثيرة ورتب وكاتقوري»)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if any(p.search(raw) for p in _BUILDER_PATTERNS):
+        return True
+    groups = sum(1 for p in _PLURAL_GROUPS if p.search(raw))
+    if groups >= 2 and re.search(
+            r"اصنع|سو|سوي|انشئ|انشي|اعمل|جهز|رتب|create|make|build", raw, re.I):
+        # Two+ structure types at once is a build, unless it is one
+        # precisely named item («سو روم اسمه X ورول اسمه Y» stays chat
+        # for the single-action parser to clarify/handle separately).
+        if groups >= 3 or re.search(r"كثير|احتراف|كل|many|lots", raw, re.I):
+            return True
+    return False
+
+
+# -------------------------------------------------------------- name sanity
+_SENTENCE_WORDS = {
+    "عليك", "انت", "أنت", "حسب", "كثيرة", "كثيره", "كثير", "احترافية",
+    "احترافيه", "للسيرفر", "والكاتقوري", "القنوات", "المهمة", "المهمه",
+    "ابغى", "ابي", "اريد", "عشان", "لأن", "لان", "مثل", "مشابه", "افضل",
+    "أفضل", "وخليهم", "علي", "على",
+}
+
+
+def name_problem(name):
+    """Return an Arabic clarification if a name looks like a sentence."""
+    name = str(name or "").strip()
+    if not name:
+        return None  # empty handled by existing clarify paths
+    words = name.split()
+    if len(name) > 40 or len(words) > 5 or \
+            any(w.strip("・『』") in _SENTENCE_WORDS for w in words):
+        return (
+            f"الاسم «{name[:60]}» طويل ويشبه جملة، ما سوّيت شي. "
+            "عطني اسم قصير واضح، مثلاً: «سو رول اسمه VIP» أو "
+            "«سو روم اسمه ألعاب». وإذا تبغاني أبني السيرفر كامل "
+            "قول: «اصنع كل شي»."
+        )
+    return None
+
+
+# ------------------------------------------------------- hallucination guard
+_SERVER_CLAIM = re.compile(
+    r"(?:سويت|سوّيت|صنعت|انشأت|أنشأت|أنشئت|انشئت|جهزت|رتبت|خلصت|"
+    r"تم\s+(?:إنشاء|انشاء|إنشاء|صنع|بناء)|created|built)"
+    r"[^.\n]{0,60}?"
+    r"(?:روم|قناة|قناه|كاتقوري|كاتيجوري|رول|رتبة|رتبه|رتب|السيرفر|"
+    r"كل\s*(?:شي|شيء)|channels?|categor|roles?|server)",
+    re.I,
+)
+HONEST_SERVER_CORRECTION = (
+    "لحظة، أصلّح كلامي بصدق 🙏 أنا ما نفّذت شي فعليًا في السيرفر، "
+    "واللي انكتب قبل كان وصف بس مو تنفيذ. إذا تبغاني أبنيه صدق، "
+    "قول «اصنع كل شي» وبعرض لك خطة بزر تأكيد، وبعدها أنفّذها "
+    "وأقولك وش انصنع فعليًا بالأسماء والأعداد."
+)
+
+
+def claims_server_execution(text):
+    """True if AI text claims it already built/created server structure."""
+    return bool(_SERVER_CLAIM.search(str(text or "")))
+
+
+def guard_server_claim(answer):
+    """Honest correction text if the answer falsely claims execution."""
+    if claims_server_execution(answer):
+        return HONEST_SERVER_CORRECTION
+    return None
 
 
 # ------------------------------------------------------------------ parsing
@@ -128,6 +296,12 @@ def parse_server_action(text):
     if not raw or _NEGATIVE.search(raw):
         return None
     raw = _POLITE_PREFIX.sub("", raw, count=1).strip()
+    # Multi-action build («اصنع كل شي» / رومات+رتب+كاتقوري) must route
+    # to the batch builder, never to single-action parsing or the LLM.
+    if is_server_builder_request(raw):
+        channel_id, role_id, member_id = _mentions(raw)
+        return ServerAction("build_server", channel_id=channel_id,
+                            role_id=role_id, member_id=member_id, raw=raw)
     channel_id, role_id, member_id = _mentions(raw)
     low = raw.lower()
 
@@ -385,6 +559,96 @@ def _role_hierarchy_block(role, guild, requester, bot_member):
     return None
 
 
+async def _execute_build_plan(action, guild, requester):
+    """Batch-create the template; report only what actually happened."""
+    plan = build_server_plan()
+    reason = f"BloomyAI build: requested by {getattr(requester, 'id', '?')}"
+    created_cats, created_chans, created_roles = [], [], []
+    skipped, failures = [], []
+
+    existing_cats = {_normalize_name(c.name): c for c in guild.categories}
+    existing_chans = {_normalize_name(c.name) for c in guild.channels}
+    existing_roles = {_normalize_name(r.name) for r in guild.roles}
+
+    async def _pace():
+        if BUILD_DELAY_SECONDS:
+            await asyncio.sleep(BUILD_DELAY_SECONDS)
+
+    for cat_name, channels in plan["categories"]:
+        parent = existing_cats.get(_normalize_name(cat_name))
+        if parent is not None:
+            skipped.append(cat_name)
+        else:
+            try:
+                parent = await guild.create_category(cat_name, reason=reason)
+                created_cats.append(cat_name)
+                existing_cats[_normalize_name(cat_name)] = parent
+            except Exception as exc:
+                logger.warning("Build category %s failed (%s)",
+                               cat_name, type(exc).__name__)
+                failures.append(cat_name)
+                parent = None
+            await _pace()
+        for chan_name, is_voice in channels:
+            if _normalize_name(chan_name) in existing_chans:
+                skipped.append(chan_name)
+                continue
+            try:
+                creator = (guild.create_voice_channel if is_voice
+                           else guild.create_text_channel)
+                await creator(chan_name, category=parent, reason=reason)
+                created_chans.append(chan_name)
+                existing_chans.add(_normalize_name(chan_name))
+            except Exception as exc:
+                logger.warning("Build channel %s failed (%s)",
+                               chan_name, type(exc).__name__)
+                failures.append(chan_name)
+            await _pace()
+
+    for role_name, color in plan["roles"]:
+        if _normalize_name(role_name) in existing_roles:
+            skipped.append(role_name)
+            continue
+        try:
+            # No permissions argument: ranks start with none, always.
+            await guild.create_role(name=role_name, color=color, reason=reason)
+            created_roles.append(role_name)
+            existing_roles.add(_normalize_name(role_name))
+        except Exception as exc:
+            logger.warning("Build role %s failed (%s)",
+                           role_name, type(exc).__name__)
+            failures.append(role_name)
+        await _pace()
+
+    lines = [
+        f"✅ خلّصت البناء فعليًا: {len(created_cats)} كاتقوري، "
+        f"{len(created_chans)} روم، {len(created_roles)} رتبة انصنعت الحين.",
+    ]
+    if created_cats:
+        lines.append("الكاتقوري: " + "، ".join(created_cats))
+    if created_chans:
+        lines.append("الرومات: " + "، ".join(created_chans))
+    if created_roles:
+        lines.append("الرتب: " + "، ".join(created_roles)
+                     + " (بدون صلاحيات، عدّلها يدويًا إذا احتجت)")
+    if skipped:
+        lines.append(f"تخطّيت {len(skipped)} موجود أصلًا: "
+                     + "، ".join(skipped[:12]))
+    if failures:
+        lines.append(f"⚠️ فشل {len(failures)}: " + "، ".join(failures[:12])
+                     + " — تأكد من صلاحيات البوت وجرّب ثاني.")
+    if not (created_cats or created_chans or created_roles) and not failures:
+        lines.append("كل شي موجود أصلًا، ما احتجت أصنع شي جديد.")
+    logger.info(
+        "Server build executed | guild=%s requester=%s cats=%d chans=%d "
+        "roles=%d skipped=%d failures=%d",
+        getattr(guild, "id", "?"), getattr(requester, "id", "?"),
+        len(created_cats), len(created_chans), len(created_roles),
+        len(skipped), len(failures),
+    )
+    return ServerResult("ok", "\n".join(lines), action)
+
+
 async def execute_server_action(action, guild, requester, bot_member,
                                 current_channel=None, confirmed=False):
     """Validate + execute one parsed action. Duck-typed for tests."""
@@ -397,17 +661,55 @@ async def execute_server_action(action, guild, requester, bot_member,
             "Administrator فقط. ما نفّذت شي.",
             action,
         )
-    needed = _BOT_PERMISSION.get(action.kind)
     bot_perms = getattr(bot_member, "guild_permissions", None)
-    if needed and not (bot_perms and (
+
+    def _bot_has(perm):
+        return bool(bot_perms and (
             getattr(bot_perms, "administrator", False)
-            or getattr(bot_perms, needed, False))):
+            or getattr(bot_perms, perm, False)))
+
+    if action.kind == "build_server":
+        missing = [p for p in ("manage_channels", "manage_roles")
+                   if not _bot_has(p)]
+        if missing:
+            names = " و".join(_PERMISSION_AR[p] for p in missing)
+            return ServerResult(
+                "refused",
+                f"⛔ البوت نفسه ما عنده صلاحية {names}. "
+                "فعّلها لرول Bloomy من إعدادات السيرفر وجرّب ثاني. "
+                "ما نفّذت شي.",
+                action,
+            )
+        plan = build_server_plan()
+        if not confirmed:
+            return ServerResult(
+                "confirm_needed",
+                format_server_plan(plan),
+                action, description="بناء هيكل السيرفر كامل",
+            )
+        return await _execute_build_plan(action, guild, requester)
+
+    needed = _BOT_PERMISSION.get(action.kind)
+    if needed and not _bot_has(needed):
         return ServerResult(
             "refused",
             f"⛔ البوت نفسه ما عنده صلاحية {_PERMISSION_AR[needed]}. "
             "فعّلها لرول Bloomy من إعدادات السيرفر وجرّب ثاني.",
             action,
         )
+
+    # Sentence-like names («احترافية كثيرة للسيرفر والكاتقوري...») must
+    # never become a real role/channel; ask for a short name instead.
+    if action.kind in ("create_text_channel", "create_voice_channel",
+                       "create_category", "create_role"):
+        problem = name_problem(action.name)
+        if problem:
+            return ServerResult("clarify", problem, action)
+    if action.kind in ("rename_channel", "rename_category",
+                       "rename_role", "rename_server"):
+        problem = name_problem(action.new_name)
+        if problem:
+            return ServerResult("clarify", problem, action)
 
     reason = f"BloomyAI: requested by {getattr(requester, 'id', '?')}"
     kind = action.kind
