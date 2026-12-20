@@ -155,9 +155,15 @@ class Config:
 
     MAX_HISTORY_CHARS = _env_int("MAX_HISTORY_CHARS", 6000)
     MAX_HISTORY_MESSAGES = _env_int("MAX_HISTORY_MESSAGES", 16)
-    MAX_CONCURRENT_AI_REQUESTS = _env_int("MAX_CONCURRENT_AI_REQUESTS", 2)
-    MAX_QUEUED_PER_CHANNEL = _env_int("MAX_QUEUED_PER_CHANNEL", 6)
-    USER_COOLDOWN_SECONDS = _env_float("USER_COOLDOWN_SECONDS", 3)
+    # 5.2 parallel group chat: NO queue. Members are answered
+    # concurrently; this is only a high global safety cap. Overflow is
+    # answered gracefully (try again), never parked in a long queue.
+    # (MAX_CONCURRENT_AI_REQUESTS / MAX_QUEUED_PER_CHANNEL are retired.)
+    MAX_CONCURRENT_CHATS = _env_int("MAX_CONCURRENT_CHATS", 20)
+    # Fairness: one member cannot hog every slot.
+    MAX_INFLIGHT_PER_USER = _env_int("MAX_INFLIGHT_PER_USER", 3)
+    # Short per-user anti-spam cooldown only (not a queue).
+    USER_COOLDOWN_SECONDS = _env_float("USER_COOLDOWN_SECONDS", 1)
     MAX_IMAGE_BYTES = 8 * 1024 * 1024
     DISCORD_MESSAGE_LIMIT = 1900
 
@@ -211,8 +217,8 @@ class Config:
             raise RuntimeError("Timeout and output token limit must be positive.")
         if not 0 <= cls.AI_MAX_RETRIES <= 5:
             raise RuntimeError("AI_MAX_RETRIES must be between 0 and 5.")
-        if cls.MAX_CONCURRENT_AI_REQUESTS < 1 or cls.MAX_QUEUED_PER_CHANNEL < 1:
-            raise RuntimeError("Concurrency and queue limits must be positive.")
+        if cls.MAX_CONCURRENT_CHATS < 1 or cls.MAX_INFLIGHT_PER_USER < 1:
+            raise RuntimeError("Concurrency limits must be positive.")
         if cls.USER_COOLDOWN_SECONDS < 0:
             raise RuntimeError("USER_COOLDOWN_SECONDS cannot be negative.")
         if not 0 <= cls.TEMPERATURE <= 2:
