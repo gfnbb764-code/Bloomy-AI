@@ -65,17 +65,25 @@ class ServerResult:
 
 # ------------------------------------------------------------------ parsing
 _NEGATIVE = re.compile(
-    r"كيف\s+(اسوي|انشي|احذف|اغير|اعمل)|وش\s+معنى|هل\s+تقدر|"
+    r"كيف\s+(اسوي|انشي|احذف|اغير|اعمل)|وش\s+معنى|"
     r"لا\s+(تسوي|تحذف|تغير|تعمل|تنشي)|"
-    r"\bhow (do|to)\b|\bcan you\b.*\?|don'?t\s+(create|delete|rename|make)",
+    r"\bhow (do|to)\b|don'?t\s+(create|delete|rename|make)",
     re.I,
 )
-_CREATE = r"(?:سو|سوي|انشئ|أنشئ|انشي|اصنع|اعمل|اضف|أضف|create|make|add)"
-_DELETE = r"(?:احذف|امسح|شيل|delete|remove)"
-_RENAME = r"(?:غير|غيّر|بدل|بدّل|rename|change)"
-_CHANNEL_WORD = r"(?:روم|قناة|قناه|channel|room)"
-_CATEGORY_WORD = r"(?:كاتقوري|كاتيجوري|كاتغوري|قسم|تصنيف|category)"
-_ROLE_WORD = r"(?:رول|رتبة|رتبه|دور|role)"
+# Polite/capability prefix: «تقدر تصنع لي رومات؟» is a real request to
+# route to server management (clarify names), not a meta question.
+_POLITE_PREFIX = re.compile(
+    r"^(?:هل\s+)?(?:تقدر|تقدرين|ممكن|لو\s+سمحت|تكفى|ابغاك|ابيك|"
+    r"can\s+you|could\s+you|please)\s+",
+    re.I,
+)
+_CREATE = (r"(?:سو|سوي|تسوي|انشئ|أنشئ|انشي|تنشئ|تنشي|اصنع|تصنع|"
+           r"اعمل|تعمل|اضف|أضف|تضيف|create|make|add)")
+_DELETE = r"(?:احذف|تحذف|امسح|تمسح|شيل|delete|remove)"
+_RENAME = r"(?:غير|غيّر|تغير|بدل|بدّل|تبدل|rename|change)"
+_CHANNEL_WORD = r"(?:روم|رومات|قناة|قناه|قنوات|channels?|rooms?)"
+_CATEGORY_WORD = r"(?:كاتقوري|كاتقوريات|كاتيجوري|كاتغوري|قسم|أقسام|اقسام|تصنيف|categor(?:y|ies))"
+_ROLE_WORD = r"(?:رول|رولات|رتبة|رتبه|رتب|دور|roles?)"
 _NAME_MARKER = r"(?:اسمه|اسمها|باسم|named|called|name is|:)?"
 
 
@@ -87,6 +95,9 @@ def _clean_name(raw):
     # Drop trailing color / category clauses accidentally captured.
     name = re.split(r"\s+(?:لونه|لونها|لون|color|في\s+(?:كاتقوري|كاتيجوري|قسم)|"
                     r"in\s+(?:category|the category))\b", name, flags=re.I)[0]
+    # Trailing vocative («... يا كلب؟») is addressing the bot, not a name.
+    name = re.sub(r"\s+يا\s+(?:كلب|وحش|بطل|ذيب|حمود|بلومي|bloomy)\s*$",
+                  "", name, flags=re.I)
     return name.strip(" .،,!؟?:;-–—\"'«»()[]")[:100]
 
 
@@ -116,6 +127,7 @@ def parse_server_action(text):
     raw = str(text or "").strip()
     if not raw or _NEGATIVE.search(raw):
         return None
+    raw = _POLITE_PREFIX.sub("", raw, count=1).strip()
     channel_id, role_id, member_id = _mentions(raw)
     low = raw.lower()
 
@@ -183,9 +195,23 @@ def parse_server_action(text):
     if match:
         return action("remove_role", name=_clean_name(match.group(1)))
 
+    # Plural creation without a concrete list («تقدر تصنع لي رومات؟»):
+    # route to server management and ask how many / which names. Never
+    # fall through to image generation or invent channel names.
+    match = re.search(
+        rf"{_CREATE}\s+(?:لي\s+)?"
+        r"(رومات|قنوات|رولات|كاتقوريات|channels|rooms|roles|categories)\b",
+        raw, re.I)
+    if match:
+        labels = {"رومات": "رومات", "قنوات": "رومات", "channels": "رومات",
+                  "rooms": "رومات", "رولات": "رولات", "roles": "رولات",
+                  "كاتقوريات": "كاتقوريات", "categories": "كاتقوريات"}
+        return action("server_clarify",
+                      name=labels[match.group(1).lower()])
+
     # Roles: create / delete / rename.
     match = re.search(
-        rf"{_CREATE}\s+{_ROLE_WORD}\s*{_NAME_MARKER}\s*(.+)", raw, re.I)
+        rf"{_CREATE}\s+(?:لي\s+)?{_ROLE_WORD}\s*{_NAME_MARKER}\s*(.*)", raw, re.I)
     if match:
         return action("create_role", name=_clean_name(match.group(1)),
                       color=_extract_color(raw))
@@ -202,7 +228,7 @@ def parse_server_action(text):
 
     # Categories: create / delete / rename.
     match = re.search(
-        rf"{_CREATE}\s+{_CATEGORY_WORD}\s*{_NAME_MARKER}\s*(.+)", raw, re.I)
+        rf"{_CREATE}\s+(?:لي\s+)?{_CATEGORY_WORD}\s*{_NAME_MARKER}\s*(.*)", raw, re.I)
     if match:
         return action("create_category", name=_clean_name(match.group(1)))
     match = re.search(
@@ -234,8 +260,8 @@ def parse_server_action(text):
     if match and (channel_id or _clean_name(match.group(1))):
         return action("delete_channel", name=_clean_name(match.group(1)))
     match = re.search(
-        rf"{_CREATE}\s+{_CHANNEL_WORD}\s+(صوتي|صوتيه|كتابي|نصي|voice|text)?\s*"
-        rf"{_NAME_MARKER}\s*(.+)", raw, re.I)
+        rf"{_CREATE}\s+(?:لي\s+)?{_CHANNEL_WORD}\s*(صوتي|صوتيه|كتابي|نصي|voice|text)?\s*"
+        rf"{_NAME_MARKER}\s*(.*)", raw, re.I)
     if match:
         voice = (match.group(1) or "").lower() in ("صوتي", "صوتيه", "voice")
         category = ""
@@ -247,7 +273,7 @@ def parse_server_action(text):
                       name=_clean_name(match.group(2)), category_name=category)
     # «سو روم صوتي اسمه X» word order variant.
     match = re.search(
-        rf"{_CREATE}\s+(صوتي|voice)\s+{_CHANNEL_WORD}\s*{_NAME_MARKER}\s*(.+)",
+        rf"{_CREATE}\s+(?:لي\s+)?(صوتي|voice)\s+{_CHANNEL_WORD}\s*{_NAME_MARKER}\s*(.*)",
         raw, re.I)
     if match:
         return action("create_voice_channel", name=_clean_name(match.group(2)))
@@ -464,9 +490,21 @@ async def execute_server_action(action, guild, requester, bot_member,
 
     # --- execute ---
     try:
+        if kind == "server_clarify":
+            return ServerResult(
+                "clarify",
+                f"إي أقدر أسوي {action.name} 😄 كم واحد تبغى ووش أسمائهم؟ "
+                "اكتبهم لي واحد واحد، مثلاً: «سو روم اسمه ألعاب» "
+                "و«سو روم صوتي اسمه عام».",
+                action,
+            )
         if kind == "create_text_channel" or kind == "create_voice_channel":
             if not action.name:
-                return ServerResult("clarify", "وش اسم الروم الجديد؟", action)
+                return ServerResult(
+                    "clarify",
+                    "إي أقدر 😄 وش اسم الروم الجديد؟ مثال: "
+                    "«سو روم اسمه ألعاب» أو «سو روم صوتي اسمه عام».",
+                    action)
             parent = None
             if action.category_name:
                 parent, candidates = resolve_by_name(
