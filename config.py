@@ -107,6 +107,13 @@ class Config:
     # destructive actions. See core/server_admin.py for the safety model.
     SERVER_MANAGEMENT = _env_bool("SERVER_MANAGEMENT", True)
 
+    # Auto-reactions on messages Bloomy engages with (sentiment/topic),
+    # plus 👍/👎 feedback seeds on its own AI replies (counted in /stats).
+    REACTIONS_ENABLED = _env_bool("REACTIONS_ENABLED", True)
+    REACTION_CHANCE = _env_float("REACTION_CHANCE", 0.7)
+    REACTION_COOLDOWN_SECONDS = _env_float("REACTION_COOLDOWN_SECONDS", 60)
+    FEEDBACK_REACTIONS = _env_bool("FEEDBACK_REACTIONS", True)
+
     # No artificial reply delays: model/network latency is the real bottleneck.
     GROUP_CONTEXT_MESSAGES = 12
     MAX_OUTPUT_TOKENS = _env_int("MAX_OUTPUT_TOKENS", 400)
