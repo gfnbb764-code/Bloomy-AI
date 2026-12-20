@@ -1,0 +1,541 @@
+"""BloomyAI 5.1 voice music: join voice, play requested/random songs.
+
+Natural language («ادخل الفويس», «شغل اغنية عشوائية», «ادخل فويس لحالك
+وشغل اغنية») + slash commands. Streaming via yt-dlp (search/URL resolve)
++ FFmpegPCMAudio; needs PyNaCl for voice encryption and an ffmpeg binary
+on the host. Everything degrades with a clear Arabic message when those
+are missing (e.g. some free hosts) instead of crashing the bot.
+"""
+import asyncio
+import random
+import re
+import shutil
+from collections import deque
+from dataclasses import dataclass, field
+
+import discord
+
+from core.intent import normalize
+from core import ui as bui
+
+try:
+    import yt_dlp
+except Exception:  # pragma: no cover - depends on host install
+    yt_dlp = None
+
+try:
+    import nacl  # noqa: F401  (PyNaCl, required by discord.py voice)
+    _NACL_OK = True
+except Exception:  # pragma: no cover
+    _NACL_OK = False
+
+try:
+    import davey  # noqa: F401  (DAVE voice encryption, discord.py >= 2.6)
+    _DAVEY_OK = True
+except Exception:  # pragma: no cover
+    _DAVEY_OK = False
+
+
+def voice_available(ffmpeg_path="ffmpeg"):
+    """(ok, [Arabic reasons]) — checked at startup and before joining."""
+    reasons = []
+    if yt_dlp is None:
+        reasons.append("مكتبة yt-dlp مو مثبّتة (حدّث requirements.txt)")
+    if not _NACL_OK:
+        reasons.append("مكتبة PyNaCl مو مثبّتة (حدّث requirements.txt)")
+    if not _DAVEY_OK:
+        reasons.append("مكتبة davey مو مثبّتة (حدّث requirements.txt)")
+    if not shutil.which(ffmpeg_path):
+        reasons.append("برنامج ffmpeg مو موجود على الاستضافة")
+    return (not reasons), reasons
+
+
+# ------------------------------------------------------------------ tracks
+@dataclass
+class Track:
+    title: str
+    stream_url: str = ""
+    webpage_url: str = ""
+    duration: int = 0
+    thumbnail: str = ""
+    requester: str = ""
+    query: str = ""
+
+    def duration_text(self):
+        if not self.duration:
+            return "—"
+        m, s = divmod(int(self.duration), 60)
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+RANDOM_POOL = [
+    # Arabic vibes
+    "اغنية عربية هادية", "طرب عربي اصيل", "اغاني سعودية مشهورة",
+    "فيروز اغاني", "ام كلثوم طرب", "عبدالمجيد عبدالله اغاني",
+    "محمد عبده اغاني", "راشد الماجد اغاني", "عمرو دياب اغاني",
+    "اغاني خليجية حماسية", "شيلات حماسية", "اغنية عربية رومانسية",
+    "نانسي عجرم اغاني", "تامر حسني اغاني", "اصالة اغاني",
+    # English / global
+    "lofi hip hop beats", "chill pop songs", "top hits 2024 pop",
+    "acoustic covers relaxing", "jazz cafe music", "piano relaxing music",
+    "edm party mix", "rock classics playlist", "indie pop songs",
+    "synthwave mix", "anime opening songs", "video game music chill",
+    "happy upbeat songs", "night drive music",
+]
+
+
+class RandomPicker:
+    """Random pool picks with no immediate repeats (remembers recent)."""
+
+    def __init__(self, pool=None, rng=None, memory=5):
+        self.pool = list(pool or RANDOM_POOL)
+        self.rng = rng or random.Random()
+        self.memory = max(1, min(memory, len(self.pool) - 1))
+        self.recent = deque(maxlen=self.memory)
+
+    def pick(self):
+        choices = [q for q in self.pool if q not in self.recent] or self.pool
+        choice = self.rng.choice(choices)
+        self.recent.append(choice)
+        return choice
+
+
+# ------------------------------------------------------- natural detection
+@dataclass
+class VoiceRequest:
+    action: str = ""      # join|join_random|play|play_random|leave|skip|
+    #                       stop|pause|resume|queue|nowplaying|volume
+    query: str = ""
+    alone: bool = False
+    volume: int = -1
+
+
+_NEGATIVE = re.compile(
+    r"(وش|ايش|ما|ماذا)\s+(معنى|يعني)|معنى\s+كلمه|كيف\s+(اشغل|ادخل|اسوي)"
+    r"|لا\s+(تدخل|تشغل|تغني)|ما\s+ابغى\s+(اغنيه|موسيقى|فويس)"
+    r"|اكتب\s+كود|what does|how do i|don't (join|play)"
+)
+_RANDOM_WORD = re.compile(r"عشوائي|عشوايي|اي\s+(اغنيه|شي|شئ)|random|anything")
+_SONG_WORD = re.compile(r"اغنيه|اغاني|موسيقى|طرب|شيله|song|music|track")
+_ALONE_WORD = re.compile(r"لحالك|لوحدك|بنفسك|alone|by yourself")
+_VOICE_WORD = re.compile(r"فويس|الصوتي|voice|vc\b")
+_JOIN_WORD = re.compile(r"ادخل|خش|تعال|انضم|join|come")
+_PLAY_WORD = re.compile(r"شغل|شغلي|حط|play|put on")
+_LEAVE_WORD = re.compile(r"اطلع|اخرج|غادر|leave|disconnect|اطرد نفسك")
+_SKIP_WORD = re.compile(r"تخطى|التالي|اللي بعدها|skip|next song|غير الاغنيه|بدل الاغنيه")
+_STOP_WORD = re.compile(r"وقف الاغنيه|وقف الموسيقى|اسكت|stop( the)? (song|music)")
+_PAUSE_WORD = re.compile(r"ايقاف مؤقت|وقفها شوي|pause")
+_RESUME_WORD = re.compile(r"كمل الاغنيه|كملها|resume|شغلها ثاني")
+_QUEUE_WORD = re.compile(r"وش القائمه|القائمه|الطابور|queue|وش الجاي")
+_NOW_WORD = re.compile(r"وش الاغنيه ذي|وش يشتغل|وش مشغل|now playing|what'?s playing")
+_VOLUME_WORD = re.compile(r"(الصوت|الفوليوم|volume)\s*(?:الى|ل|عند)?\s*(\d{1,3})")
+
+
+def detect_voice_request(text):
+    """Voice/music intent from natural Arabic/English, or None for chat."""
+    t = normalize(text)
+    if not t or _NEGATIVE.search(t):
+        return None
+    # Never hijack reactions / server-admin phrasing («حط رياكشن», «حط سلو مود»).
+    if "رياكشن" in t or "reaction" in t:
+        return None
+    if re.search(r"سلو ?مود|كاتقوري|رولات?\b|صلاحيات", t) and not _SONG_WORD.search(t):
+        return None
+    alone = bool(_ALONE_WORD.search(t))
+    m = _VOLUME_WORD.search(t)
+    if m:
+        return VoiceRequest("volume", volume=max(0, min(100, int(m.group(2)))))
+    if _NOW_WORD.search(t):
+        return VoiceRequest("nowplaying")
+    if _QUEUE_WORD.search(t) and (_SONG_WORD.search(t) or "قائمه" in t
+                                   or "queue" in t or "طابور" in t):
+        return VoiceRequest("queue")
+    if _SKIP_WORD.search(t):
+        return VoiceRequest("skip")
+    if _PAUSE_WORD.search(t):
+        return VoiceRequest("pause")
+    if _RESUME_WORD.search(t):
+        return VoiceRequest("resume")
+    if _STOP_WORD.search(t):
+        return VoiceRequest("stop")
+    if _LEAVE_WORD.search(t) and (_VOICE_WORD.search(t) or "اطلع" in t
+                                   or "leave" in t or "disconnect" in t):
+        return VoiceRequest("leave")
+
+    wants_random = bool(_RANDOM_WORD.search(t))
+    wants_song = bool(_SONG_WORD.search(t))
+    # «حط» alone is too generic («حط رياكشن/سلو مود»); it only counts as
+    # play with a song/voice/random word around it.
+    wants_play = bool(re.search(r"شغل|شغلي|play|put on", t)) or (
+        bool(_PLAY_WORD.search(t))
+        and bool(_SONG_WORD.search(t) or _VOICE_WORD.search(t)
+                 or _RANDOM_WORD.search(t)))
+    wants_join = bool(_JOIN_WORD.search(t)) and bool(_VOICE_WORD.search(t))
+
+    if wants_join and (wants_random or wants_song or wants_play):
+        return VoiceRequest("join_random" if wants_random else "play",
+                            query="" if wants_random else _extract_query(t),
+                            alone=alone)
+    if wants_join:
+        return VoiceRequest("join", alone=alone)
+    if wants_play and wants_random:
+        return VoiceRequest("play_random", alone=alone)
+    if wants_play and (wants_song or _extract_query(t)):
+        query = _extract_query(t)
+        if query or wants_song:
+            return VoiceRequest("play", query=query, alone=alone)
+    if wants_random and wants_song:
+        return VoiceRequest("play_random", alone=alone)
+    return None
+
+
+def _extract_query(t):
+    """Song query after the play verb, minus filler words."""
+    m = re.search(r"(?:شغل|شغلي|حط|play|put on)\s+(?:لي\s+|لنا\s+)?(.+)$", t)
+    if not m:
+        return ""
+    q = m.group(1).strip(" .،,!؟?")
+    q = re.sub(r"^(اغنيه|اغاني|موسيقى|song|music)\s+", "", q)
+    q = re.sub(r"\s+(بالفويس|في الفويس|عشوائيه?|random)$", "", q)
+    if q in ("", "اغنيه", "موسيقى", "شي", "اي شي"):
+        return ""
+    return q
+
+
+# ---------------------------------------------------------------- resolver
+YTDL_OPTS = {
+    "format": "bestaudio/best",
+    "quiet": True,
+    "no_warnings": True,
+    "noplaylist": True,
+    "default_search": "ytsearch1",
+    "source_address": "0.0.0.0",
+    "extract_flat": False,
+}
+
+
+def _extract_sync(query, ydl_factory=None):
+    factory = ydl_factory or (lambda opts: yt_dlp.YoutubeDL(opts))
+    with factory(dict(YTDL_OPTS)) as ydl:
+        info = ydl.extract_info(query, download=False)
+    if info and info.get("entries"):
+        entries = [e for e in info["entries"] if e]
+        info = entries[0] if entries else None
+    return info
+
+
+async def resolve_track(query, requester="", ydl_factory=None):
+    """Search text or URL -> Track with a direct stream URL (or None)."""
+    if yt_dlp is None and ydl_factory is None:
+        return None
+    target = query if re.match(r"https?://", query or "") \
+        else f"ytsearch1:{query}"
+    info = await asyncio.to_thread(_extract_sync, target, ydl_factory)
+    if not info or not info.get("url"):
+        return None
+    return Track(
+        title=info.get("title") or query,
+        stream_url=info["url"],
+        webpage_url=info.get("webpage_url") or "",
+        duration=int(info.get("duration") or 0),
+        thumbnail=info.get("thumbnail") or "",
+        requester=requester,
+        query=query,
+    )
+
+
+# ------------------------------------------------------------------ player
+@dataclass
+class GuildPlayer:
+    guild_id: int
+    queue: deque = field(default_factory=deque)
+    current: Track = None
+    volume: float = 0.5
+    text_channel: object = None
+    idle_task: object = None
+    picker: RandomPicker = field(default_factory=RandomPicker)
+    last_random_query: str = ""
+
+    def enqueue(self, track, max_queue=50):
+        if len(self.queue) >= max_queue:
+            return False
+        self.queue.append(track)
+        return True
+
+
+class MusicManager:
+    """Per-guild queues + playback. Source factory injectable for tests."""
+
+    def __init__(self, bot, idle_seconds=180, default_volume=0.5,
+                 max_queue=50, ffmpeg_path="ffmpeg", source_factory=None,
+                 resolver=None):
+        self.bot = bot
+        self.idle_seconds = idle_seconds
+        self.default_volume = default_volume
+        self.max_queue = max_queue
+        self.ffmpeg_path = ffmpeg_path
+        self.source_factory = source_factory or self._ffmpeg_source
+        self.resolver = resolver or resolve_track
+        self.players = {}
+
+    def player(self, guild_id):
+        if guild_id not in self.players:
+            self.players[guild_id] = GuildPlayer(
+                guild_id, volume=self.default_volume)
+        return self.players[guild_id]
+
+    def _ffmpeg_source(self, track, volume):
+        audio = discord.FFmpegPCMAudio(
+            track.stream_url,
+            executable=self.ffmpeg_path,
+            before_options="-reconnect 1 -reconnect_streamed 1 "
+                           "-reconnect_delay_max 5",
+            options="-vn",
+        )
+        return discord.PCMVolumeTransformer(audio, volume=volume)
+
+    # ------------------------------------------------------------ joining
+    async def join(self, guild, channel):
+        vc = guild.voice_client
+        if vc and vc.is_connected():
+            if vc.channel.id != channel.id:
+                await vc.move_to(channel)
+            return vc
+        return await channel.connect(timeout=20, reconnect=True)
+
+    @staticmethod
+    def pick_alone_channel(guild):
+        """Most populated voice channel the bot can join, else the first."""
+        candidates = []
+        for ch in guild.voice_channels:
+            perms = ch.permissions_for(guild.me) if guild.me else None
+            if perms and not (perms.connect and perms.speak):
+                continue
+            humans = [m for m in ch.members if not m.bot]
+            candidates.append((len(humans), ch))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: -x[0])
+        return candidates[0][1]
+
+    # ----------------------------------------------------------- playback
+    async def play_query(self, guild, channel, text_channel, query,
+                         requester=""):
+        """Resolve + enqueue/start. Returns (status, track|message)."""
+        player = self.player(guild.id)
+        player.text_channel = text_channel
+        track = await self.resolver(query, requester=requester)
+        if track is None:
+            return "not_found", None
+        vc = await self.join(guild, channel)
+        if player.current is not None or vc.is_playing() or vc.is_paused():
+            if not player.enqueue(track, self.max_queue):
+                return "queue_full", track
+            return "queued", track
+        await self._start(guild, vc, track)
+        return "playing", track
+
+    async def play_random(self, guild, channel, text_channel, requester=""):
+        player = self.player(guild.id)
+        query = player.picker.pick()
+        player.last_random_query = query
+        return await self.play_query(guild, channel, text_channel, query,
+                                     requester=requester)
+
+    async def _start(self, guild, vc, track):
+        player = self.player(guild.id)
+        self._cancel_idle(player)
+        player.current = track
+        source = self.source_factory(track, player.volume)
+
+        def _after(error):
+            # discord.py calls this from the audio thread; but if it ever
+            # fires on the event-loop thread, schedule instead of blocking.
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is self.bot.loop:
+                running.create_task(self._advance(guild))
+                return
+            fut = asyncio.run_coroutine_threadsafe(
+                self._advance(guild), self.bot.loop)
+            try:
+                fut.result(timeout=30)
+            except Exception:
+                pass
+
+        vc.play(source, after=_after)
+        if player.text_channel is not None:
+            try:
+                await player.text_channel.send(
+                    embed=now_playing_embed(track, player),
+                    view=MusicControls(self, guild.id))
+            except Exception:
+                pass
+
+    async def _advance(self, guild):
+        """Autoplay next queued track, else start the idle disconnect."""
+        player = self.player(guild.id)
+        vc = guild.voice_client
+        player.current = None
+        if vc is None or not vc.is_connected():
+            player.queue.clear()
+            return
+        if player.queue:
+            await self._start(guild, vc, player.queue.popleft())
+        else:
+            self._schedule_idle(guild)
+
+    def _schedule_idle(self, guild):
+        player = self.player(guild.id)
+        self._cancel_idle(player)
+
+        async def _idle():
+            try:
+                await asyncio.sleep(self.idle_seconds)
+                vc = guild.voice_client
+                if vc and vc.is_connected() and not vc.is_playing() \
+                        and not vc.is_paused():
+                    await vc.disconnect()
+                    if player.text_channel is not None:
+                        await player.text_channel.send(
+                            "طلعت من الفويس عشان ما فيه شي يشتغل 👋 "
+                            "قول «ادخل الفويس» وأرجع.")
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+        player.idle_task = asyncio.ensure_future(_idle())
+
+    @staticmethod
+    def _cancel_idle(player):
+        if player.idle_task and not player.idle_task.done():
+            player.idle_task.cancel()
+        player.idle_task = None
+
+    # ------------------------------------------------------------ controls
+    def skip(self, guild):
+        vc = guild.voice_client
+        if vc and (vc.is_playing() or vc.is_paused()):
+            vc.stop()  # after-callback advances the queue
+            return True
+        return False
+
+    async def stop(self, guild):
+        player = self.player(guild.id)
+        player.queue.clear()
+        player.current = None
+        vc = guild.voice_client
+        if vc and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+        self._schedule_idle(guild)
+
+    async def leave(self, guild):
+        player = self.player(guild.id)
+        player.queue.clear()
+        player.current = None
+        self._cancel_idle(player)
+        vc = guild.voice_client
+        if vc and vc.is_connected():
+            await vc.disconnect()
+            return True
+        return False
+
+    def pause(self, guild):
+        vc = guild.voice_client
+        if vc and vc.is_playing():
+            vc.pause()
+            return True
+        return False
+
+    def resume(self, guild):
+        vc = guild.voice_client
+        if vc and vc.is_paused():
+            vc.resume()
+            return True
+        return False
+
+    def set_volume(self, guild, percent):
+        player = self.player(guild.id)
+        player.volume = max(0.0, min(1.0, percent / 100))
+        vc = guild.voice_client
+        if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = player.volume
+        return int(player.volume * 100)
+
+
+# -------------------------------------------------------------------- UI
+def now_playing_embed(track, player=None):
+    fields = [("المدة", track.duration_text(), True)]
+    if track.requester:
+        fields.append(("طلبها", track.requester, True))
+    if player is not None:
+        fields.append(("بالقائمة", str(len(player.queue)), True))
+        fields.append(("الصوت", f"{int(player.volume * 100)}%", True))
+    title = f"🎵 {track.title}"[:256]
+    desc = f"[رابط الأغنية]({track.webpage_url})" if track.webpage_url else None
+    return bui.make_embed(title, desc, bui.BRAND, fields=fields,
+                          thumbnail=track.thumbnail or None)
+
+
+def queue_embed(player):
+    lines = []
+    if player.current:
+        lines.append(f"▶️ الحين: **{player.current.title}**")
+    for i, track in enumerate(list(player.queue)[:10], 1):
+        lines.append(f"{i}. **{track.title}** ({track.duration_text()})")
+    if len(player.queue) > 10:
+        lines.append(f"…و{len(player.queue) - 10} زيادة")
+    return bui.make_embed("🎧 قائمة التشغيل",
+                          "\n".join(lines) or "القائمة فاضية، قول «شغل اغنية عشوائية» 🎵")
+
+
+class MusicControls(discord.ui.View):
+    def __init__(self, manager, guild_id):
+        super().__init__(timeout=3600)
+        self.manager = manager
+        self.guild_id = guild_id
+
+    def _guild(self, interaction):
+        return interaction.guild
+
+    @discord.ui.button(label="⏸️ إيقاف مؤقت", style=discord.ButtonStyle.secondary)
+    async def pause_btn(self, interaction, button):
+        guild = self._guild(interaction)
+        if self.manager.pause(guild):
+            button.label = "▶️ أكمل"
+        elif self.manager.resume(guild):
+            button.label = "⏸️ إيقاف مؤقت"
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="⏭️ التالية", style=discord.ButtonStyle.secondary)
+    async def skip_btn(self, interaction, button):
+        skipped = self.manager.skip(self._guild(interaction))
+        await interaction.response.send_message(
+            "⏭️ تخطيتها" if skipped else "ما فيه شي يشتغل الحين",
+            ephemeral=True)
+
+    @discord.ui.button(label="🎲 عشوائية", style=discord.ButtonStyle.primary)
+    async def random_btn(self, interaction, button):
+        guild = self._guild(interaction)
+        vc = guild.voice_client
+        if not vc or not vc.is_connected():
+            await interaction.response.send_message(
+                "أنا مو بالفويس الحين 🙏", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        status, track = await self.manager.play_random(
+            guild, vc.channel, interaction.channel,
+            requester=interaction.user.display_name)
+        await interaction.followup.send(
+            f"🎲 {'أضفتها للقائمة' if status == 'queued' else 'شغلتها'}: "
+            f"**{track.title}**" if track else "ما لقيت أغنية، جرّب ثاني 🙏",
+            ephemeral=True)
+
+    @discord.ui.button(label="⏹️ إيقاف", style=discord.ButtonStyle.danger)
+    async def stop_btn(self, interaction, button):
+        await self.manager.stop(self._guild(interaction))
+        await interaction.response.send_message("⏹️ وقفت كل شي", ephemeral=True)
