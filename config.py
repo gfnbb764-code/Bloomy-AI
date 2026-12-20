@@ -5,19 +5,112 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def _env_int(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a whole number, got: {raw!r}")
+
+
+def _env_float(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got: {raw!r}")
+
+
+def _env_bool(name, default):
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} must be true or false, got: {raw!r}")
+
+
+def _env_list(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return list(default)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 class Config:
     DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+
+    # --- AI provider selection -------------------------------------------
+    # cloudflare (default, works with the existing 3.5 .env), gemini,
+    # groq, or auto (try every configured provider in order:
+    # Cloudflare -> Groq -> Gemini, falling back on quota/errors).
+    AI_PROVIDER = os.getenv("AI_PROVIDER", "cloudflare").strip().lower()
+
+    # Cloudflare Workers AI (free: 10,000 Neurons/day).
     CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
     CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
-    CF_MODEL = os.getenv(
-        "CF_MODEL", "@cf/google/gemma-4-26b-a4b-it"
+    # gpt-oss-120b: OpenAI's famous open model, smartest free text option
+    # on Cloudflare (~270 typical requests/day within the free Neurons).
+    CF_MODEL = os.getenv("CF_MODEL", "@cf/openai/gpt-oss-120b").strip()
+    # Images need a vision model; Gemma 4 sees images, gpt-oss does not.
+    CF_VISION_MODEL = os.getenv(
+        "CF_VISION_MODEL", "@cf/google/gemma-4-26b-a4b-it"
     ).strip()
-    CF_TIMEOUT_SECONDS = int(os.getenv("CF_TIMEOUT_SECONDS", "90"))
+    CF_FALLBACK_MODELS = _env_list(
+        "CF_FALLBACK_MODELS",
+        ["@cf/qwen/qwen3.8-27b", "@cf/openai/gpt-oss-20b"],
+    )
+    CF_VISION_FALLBACK_MODELS = _env_list(
+        "CF_VISION_FALLBACK_MODELS",
+        ["@cf/meta/llama-4-scout-17b-16e-instruct"],
+    )
+    CF_TIMEOUT_SECONDS = _env_int("CF_TIMEOUT_SECONDS", 90)
+    # Image generation via Cloudflare Workers AI REST (free Neurons apply).
+    CF_IMAGE_MODEL = os.getenv(
+        "CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"
+    ).strip()
+    CF_IMAGE_STEPS = _env_int("CF_IMAGE_STEPS", 4)
+
+    # Optional: Google Gemini (free tier, strongest model, tiny daily cap,
+    # Google may use free-tier prompts to improve its products).
+    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+    GEMINI_FALLBACK_MODELS = _env_list("GEMINI_FALLBACK_MODELS", [])
+
+    # Optional: Groq (free, very fast, ~30 RPM / 1000 req/day / 200k tokens/day).
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+    GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+    GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "").strip()
+    GROQ_FALLBACK_MODELS = _env_list(
+        "GROQ_FALLBACK_MODELS", ["qwen/qwen3.8-27b"]
+    )
+
+    AI_TIMEOUT_SECONDS = _env_int("AI_TIMEOUT_SECONDS", CF_TIMEOUT_SECONDS)
+    AI_MAX_RETRIES = _env_int("AI_MAX_RETRIES", 2)
+
+    # Natural requests in normal chat (no slash command needed):
+    # «سو صورة قطة» -> FLUX image, «وش آخر أخبار اليوم؟» -> web search.
+    AUTO_IMAGE = _env_bool("AUTO_IMAGE", True)
+    AUTO_SEARCH = _env_bool("AUTO_SEARCH", True)
+    # Optional cheap LLM classification for ambiguous messages only.
+    # Default off to save the free quota; heuristics handle clear cases.
+    AUTO_INTENT_LLM = _env_bool("AUTO_INTENT_LLM", False)
+
+    # Natural-language server management («سو روم اسمه ألعاب») for the
+    # guild owner / Administrator members only, with confirmation for
+    # destructive actions. See core/server_admin.py for the safety model.
+    SERVER_MANAGEMENT = _env_bool("SERVER_MANAGEMENT", True)
 
     # No artificial reply delays: model/network latency is the real bottleneck.
     GROUP_CONTEXT_MESSAGES = 12
-    MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "400"))
-    TEMPERATURE = float(os.getenv("TEMPERATURE", "0.8"))
+    MAX_OUTPUT_TOKENS = _env_int("MAX_OUTPUT_TOKENS", 400)
+    TEMPERATURE = _env_float("TEMPERATURE", 0.8)
 
     BOT_NAME = os.getenv("BOT_NAME", "Bloomy AI").strip()
     DATABASE_PATH = os.getenv("DATABASE_PATH", "data/bloomy.db")
@@ -27,10 +120,11 @@ class Config:
     DEFAULT_PERSONALITY = "Friendly"
     DEFAULT_MEMORY_MODE = "normal"
 
-    MAX_HISTORY_CHARS = int(os.getenv("MAX_HISTORY_CHARS", "3000"))
-    MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "8"))
-    MAX_CONCURRENT_AI_REQUESTS = int(os.getenv("MAX_CONCURRENT_AI_REQUESTS", "2"))
-    MAX_QUEUED_PER_CHANNEL = int(os.getenv("MAX_QUEUED_PER_CHANNEL", "6"))
+    MAX_HISTORY_CHARS = _env_int("MAX_HISTORY_CHARS", 3000)
+    MAX_HISTORY_MESSAGES = _env_int("MAX_HISTORY_MESSAGES", 8)
+    MAX_CONCURRENT_AI_REQUESTS = _env_int("MAX_CONCURRENT_AI_REQUESTS", 2)
+    MAX_QUEUED_PER_CHANNEL = _env_int("MAX_QUEUED_PER_CHANNEL", 6)
+    USER_COOLDOWN_SECONDS = _env_float("USER_COOLDOWN_SECONDS", 3)
     MAX_IMAGE_BYTES = 8 * 1024 * 1024
     DISCORD_MESSAGE_LIMIT = 1900
 
@@ -40,19 +134,54 @@ class Config:
     }
 
     @classmethod
+    def configured_providers(cls):
+        providers = []
+        if cls.CLOUDFLARE_API_TOKEN and cls.CLOUDFLARE_ACCOUNT_ID:
+            providers.append("cloudflare")
+        if cls.GROQ_API_KEY:
+            providers.append("groq")
+        if cls.GEMINI_API_KEY:
+            providers.append("gemini")
+        return providers
+
+    @classmethod
     def validate(cls):
-        missing = []
-        for name in ("DISCORD_TOKEN", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"):
-            if not getattr(cls, name):
-                missing.append(name)
-        if missing:
-            raise RuntimeError("Missing environment variables: " + ", ".join(missing))
-        if not cls.CF_MODEL:
-            raise RuntimeError("CF_MODEL cannot be empty.")
-        if cls.CF_TIMEOUT_SECONDS < 1 or cls.MAX_OUTPUT_TOKENS < 1:
+        if not cls.DISCORD_TOKEN:
+            raise RuntimeError("Missing environment variable: DISCORD_TOKEN")
+        if cls.AI_PROVIDER not in ("cloudflare", "gemini", "groq", "auto"):
+            raise RuntimeError(
+                "AI_PROVIDER must be one of: cloudflare, gemini, groq, auto"
+            )
+        configured = cls.configured_providers()
+        if cls.AI_PROVIDER == "auto":
+            if not configured:
+                raise RuntimeError(
+                    "AI_PROVIDER=auto but no provider is configured. Set "
+                    "CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID, "
+                    "GROQ_API_KEY, or GEMINI_API_KEY."
+                )
+        elif cls.AI_PROVIDER not in configured:
+            hints = {
+                "cloudflare": "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID",
+                "gemini": "GEMINI_API_KEY",
+                "groq": "GROQ_API_KEY",
+            }
+            raise RuntimeError(
+                f"AI_PROVIDER={cls.AI_PROVIDER} but {hints[cls.AI_PROVIDER]} "
+                "is not set in .env."
+            )
+        if not 1 <= cls.CF_IMAGE_STEPS <= 8:
+            raise RuntimeError("CF_IMAGE_STEPS must be between 1 and 8.")
+        if not cls.CF_MODEL or not cls.CF_VISION_MODEL:
+            raise RuntimeError("CF_MODEL and CF_VISION_MODEL cannot be empty.")
+        if cls.AI_TIMEOUT_SECONDS < 1 or cls.MAX_OUTPUT_TOKENS < 1:
             raise RuntimeError("Timeout and output token limit must be positive.")
+        if not 0 <= cls.AI_MAX_RETRIES <= 5:
+            raise RuntimeError("AI_MAX_RETRIES must be between 0 and 5.")
         if cls.MAX_CONCURRENT_AI_REQUESTS < 1 or cls.MAX_QUEUED_PER_CHANNEL < 1:
             raise RuntimeError("Concurrency and queue limits must be positive.")
+        if cls.USER_COOLDOWN_SECONDS < 0:
+            raise RuntimeError("USER_COOLDOWN_SECONDS cannot be negative.")
         if not 0 <= cls.TEMPERATURE <= 2:
             raise RuntimeError("TEMPERATURE must be between 0 and 2.")
         if cls.MAX_HISTORY_CHARS < 1000:
