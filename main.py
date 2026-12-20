@@ -24,6 +24,7 @@ from core.reactions import (
 from core import features as feat
 from core import ui as bui
 from core import music as music_mod
+from core.parallel import InflightTracker, format_group_prompt
 from core.server_admin import (
     claims_server_execution, detect_server_info_request,
     execute_server_action, format_server_info, guard_server_claim,
@@ -58,14 +59,18 @@ MEMORY_MODES = {
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
-BLOOMY_VERSION = "5.1"
+BLOOMY_VERSION = "5.2"
 reaction_gate = ReactionGate(
     chance=Config.REACTION_CHANCE,
     cooldown_seconds=Config.REACTION_COOLDOWN_SECONDS,
 )
-active_requests = set()
-channel_locks = {}
-channel_pending = {}
+# 5.2 parallel group chat: NO queue, no per-channel lock. Every member
+# message runs as its own task and is answered concurrently; replies are
+# message-references so answers never mix. Only fairness limits remain:
+# a short per-user anti-spam cooldown + per-user in-flight cap here, and
+# the brain's high global concurrency cap.
+chat_tasks = set()
+user_inflight = InflightTracker(Config.MAX_INFLIGHT_PER_USER)
 # Pending ✅/❌ confirmations keyed (guild_id, channel_id, user_id) so a
 # typed «نفذ»/«نعم» works even if the button is missed.
 pending_confirmations = {}
@@ -702,18 +707,6 @@ async def process_ai_message(message, user_message):
             "Explicit reaction | emojis=%s added=%d", requested, added
         )
         return
-    key = (guild_id, message.author.id)
-    channel_id = message.channel.id
-    if key in active_requests:
-        await message.reply("طلبك السابق لا يزال قيد المعالجة، انتظر دوره.", mention_author=False)
-        return
-    pending = channel_pending.get(channel_id, 0)
-    if pending >= Config.MAX_QUEUED_PER_CHANNEL:
-        await message.reply(
-            "الروم مزدحم بطلبات الذكاء الاصطناعي حالياً. انتظر قليلاً ثم أعد المحاولة.",
-            mention_author=False,
-        )
-        return
     wait = cooldown_wait(message.author.id)
     if wait > 0:
         await message.reply(
@@ -721,11 +714,13 @@ async def process_ai_message(message, user_message):
             mention_author=False,
         )
         return
-
-    channel_pending[channel_id] = pending + 1
-    active_requests.add(key)
+    if not user_inflight.try_acquire(message.author.id):
+        await message.reply(
+            "عندك طلبات كثيرة شغالة عندي الحين 😄 خلّص واحد منها وارجع لي.",
+            mention_author=False,
+        )
+        return
     loading = None
-    lock = channel_locks.setdefault(message.channel.id, asyncio.Lock())
     try:
         emoji = (
             discord.utils.get(message.guild.emojis, name="loading")
@@ -738,146 +733,149 @@ async def process_ai_message(message, user_message):
             loading = None
 
         images = await collect_image_attachments(message)
-        # Serialize generation per channel so bursts of group chat become an orderly queue.
-        async with lock:
-            # Server management («سو روم اسمه ألعاب») — owner/Administrator
-            # only, confirmation for destructive actions.
-            server_action = (
-                parse_server_action(user_message)
-                if Config.SERVER_MANAGEMENT else None
+        # Server management («سو روم اسمه ألعاب») — owner/Administrator
+        # only, confirmation for destructive actions.
+        server_action = (
+            parse_server_action(user_message)
+            if Config.SERVER_MANAGEMENT else None
+        )
+        if server_action is not None:
+            async with message.channel.typing():
+                result = await run_server_action(
+                    server_action, message.guild, message.author,
+                    current_channel=message.channel,
+                )
+            if result.status == "confirm_needed":
+                await send_server_confirmation(
+                    message, server_action, message.guild,
+                    message.author, message.channel, user_message,
+                    result.message,
+                )
+            else:
+                await send_channel_reply(message, result.message)
+                save_exchange(
+                    guild_id, message.author.id, user_message, result.message
+                )
+            await maybe_react(
+                message, user_message,
+                forced_emoji="🛡️" if result.status == "ok" else "⚠️",
             )
-            if server_action is not None:
-                async with message.channel.typing():
-                    result = await run_server_action(
-                        server_action, message.guild, message.author,
-                        current_channel=message.channel,
-                    )
-                if result.status == "confirm_needed":
-                    await send_server_confirmation(
-                        message, server_action, message.guild,
-                        message.author, message.channel, user_message,
-                        result.message,
-                    )
-                else:
-                    await send_channel_reply(message, result.message)
-                    save_exchange(
-                        guild_id, message.author.id, user_message, result.message
-                    )
-                await maybe_react(
-                    message, user_message,
-                    forced_emoji="🛡️" if result.status == "ok" else "⚠️",
-                )
-                return
+            return
 
-            # Natural requests first: «سو صورة...» generates via FLUX and
-            # «ابحث عن...» / latest-news questions search the web, with no
-            # slash command. Detection uses the raw message, not group context.
-            intent = detect_message_intent(user_message, has_attachment=bool(images),
-                                          guild_id=guild_id, user_id=message.author.id)
-            async with message.channel.typing():
-                auto_result = await run_auto_intent(
-                    intent, user_message, guild_id, message.author.id
-                )
-            if auto_result is not None:
-                if auto_result.kind == "text" and \
-                        claims_server_execution(auto_result.text):
-                    await offer_real_server_builder(message, user_message)
-                    await maybe_react(message, user_message, forced_emoji="⚠️")
-                    return
-                if auto_result.kind == "text":
-                    guarded = await guard_ai_answer(
-                        auto_result.text, user_message, guild_id,
-                        message.author.id, user_attached_image=bool(images),
-                    )
-                    if guarded is not None:
-                        auto_result = guarded
-                if auto_result.kind == "image" and auto_result.image_bytes:
-                    file = discord.File(
-                        fp=io.BytesIO(auto_result.image_bytes),
-                        filename="bloomy_image.png",
-                    )
-                    sent = await message.reply(
-                        auto_result.caption, file=file, mention_author=False
-                    )
-                    logger.info(
-                        "Image sent as attachment | bytes=%d prompt=%r",
-                        len(auto_result.image_bytes), intent.prompt[:120],
-                    )
-                    save_exchange(
-                        guild_id, message.author.id, user_message,
-                        f"[تم توليد صورة: {intent.prompt or auto_result.caption}]",
-                    )
-                    reaction = "🎨"
-                    await seed_feedback_reactions(sent)
-                else:
-                    sent = await send_channel_reply(message, auto_result.text)
-                    save_exchange(
-                        guild_id, message.author.id, user_message,
-                        auto_result.text,
-                    )
-                    reaction = "🔎" if auto_result.searched else "💬"
-                    await seed_feedback_reactions(sent)
-                await maybe_react(message, user_message, forced_emoji=reaction)
+        # Natural requests first: «سو صورة...» generates via FLUX and
+        # «ابحث عن...» / latest-news questions search the web, with no
+        # slash command. Detection uses the raw message, not group context.
+        intent = detect_message_intent(user_message, has_attachment=bool(images),
+                                      guild_id=guild_id, user_id=message.author.id)
+        async with message.channel.typing():
+            auto_result = await run_auto_intent(
+                intent, user_message, guild_id, message.author.id
+            )
+        if auto_result is not None:
+            if auto_result.kind == "text" and \
+                    claims_server_execution(auto_result.text):
+                await offer_real_server_builder(message, user_message)
+                await maybe_react(message, user_message, forced_emoji="⚠️")
                 return
-
-            group_lines = []
-            if message.guild:
-                active_speakers = set()
-                async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
-                    if not prior.author.bot and prior.author.id != message.author.id and (prior.content.strip() or prior.attachments):
-                        body = prior.content[:500] or "[مرفق صورة]"
-                        group_lines.append(f"{prior.author.display_name}: {body}")
-                        active_speakers.add(prior.author.id)
-                group_lines.reverse()
-            prompt = user_message or ("حلّل الصورة المرفقة ووصف محتواها." if images else "مرحباً!")
-            if group_lines:
-                prompt = "سياق المحادثة الجماعية الأخيرة (للفهم فقط):\n" + "\n".join(group_lines) + "\n\nالرسالة الحالية من " + message.author.display_name + ": " + prompt
-            async with message.channel.typing():
-                answer = await build_ai_response(
-                    guild_id, message.author.id, prompt, save_history=False,
-                    images=images,
-                    analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
-                )
-                if claims_server_execution(answer):
-                    await offer_real_server_builder(message, user_message)
-                    await maybe_react(message, user_message, forced_emoji="⚠️")
-                    return
+            if auto_result.kind == "text":
                 guarded = await guard_ai_answer(
-                    answer, user_message, guild_id, message.author.id,
-                    user_attached_image=bool(images),
+                    auto_result.text, user_message, guild_id,
+                    message.author.id, user_attached_image=bool(images),
                 )
-            if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+                if guarded is not None:
+                    auto_result = guarded
+            if auto_result.kind == "image" and auto_result.image_bytes:
                 file = discord.File(
-                    fp=io.BytesIO(guarded.image_bytes),
+                    fp=io.BytesIO(auto_result.image_bytes),
                     filename="bloomy_image.png",
                 )
                 sent = await message.reply(
-                    guarded.caption, file=file, mention_author=False
+                    auto_result.caption, file=file, mention_author=False
                 )
                 logger.info(
-                    "Guard image sent as attachment | bytes=%d",
-                    len(guarded.image_bytes),
+                    "Image sent as attachment | bytes=%d prompt=%r",
+                    len(auto_result.image_bytes), intent.prompt[:120],
                 )
                 save_exchange(
                     guild_id, message.author.id, user_message,
-                    f"[تم توليد صورة: {guarded.caption}]",
+                    f"[تم توليد صورة: {intent.prompt or auto_result.caption}]",
                 )
-                await maybe_react(message, user_message, forced_emoji="🎨")
+                reaction = "🎨"
                 await seed_feedback_reactions(sent)
+            else:
+                sent = await send_channel_reply(message, auto_result.text)
+                save_exchange(
+                    guild_id, message.author.id, user_message,
+                    auto_result.text,
+                )
+                reaction = "🔎" if auto_result.searched else "💬"
+                await seed_feedback_reactions(sent)
+            await maybe_react(message, user_message, forced_emoji=reaction)
+            return
+
+        group_lines = []
+        if message.guild:
+            active_speakers = set()
+            async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
+                if prior.content.strip() or prior.attachments:
+                    body = prior.content[:500] or "[مرفق صورة]"
+                    speaker = ("Bloomy (أنت)" if bot.user
+                               and prior.author.id == bot.user.id
+                               else prior.author.display_name)
+                    group_lines.append(f"{speaker}: {body}")
+                    if not prior.author.bot:
+                        active_speakers.add(prior.author.id)
+            group_lines.reverse()
+        prompt = user_message or ("حلّل الصورة المرفقة ووصف محتواها." if images else "مرحباً!")
+        prompt = format_group_prompt(
+            group_lines, message.author.display_name, prompt
+        )
+        async with message.channel.typing():
+            answer = await build_ai_response(
+                guild_id, message.author.id, prompt, save_history=False,
+                images=images,
+                analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
+            )
+            if claims_server_execution(answer):
+                await offer_real_server_builder(message, user_message)
+                await maybe_react(message, user_message, forced_emoji="⚠️")
                 return
-            if guarded is not None:
-                answer = guarded.text
-            save_exchange(guild_id, message.author.id, user_message, answer)
-            current_personality = get_user_setting(
-                guild_id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
+            guarded = await guard_ai_answer(
+                answer, user_message, guild_id, message.author.id,
+                user_attached_image=bool(images),
             )
-            view = ResponseActions(
-                message.author.id, guild_id, user_message,
-                personality=current_personality,
+        if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+            file = discord.File(
+                fp=io.BytesIO(guarded.image_bytes),
+                filename="bloomy_image.png",
             )
-            sent = await send_channel_reply(message, answer, view=view)
-            await maybe_react(message, user_message)
+            sent = await message.reply(
+                guarded.caption, file=file, mention_author=False
+            )
+            logger.info(
+                "Guard image sent as attachment | bytes=%d",
+                len(guarded.image_bytes),
+            )
+            save_exchange(
+                guild_id, message.author.id, user_message,
+                f"[تم توليد صورة: {guarded.caption}]",
+            )
+            await maybe_react(message, user_message, forced_emoji="🎨")
             await seed_feedback_reactions(sent)
+            return
+        if guarded is not None:
+            answer = guarded.text
+        save_exchange(guild_id, message.author.id, user_message, answer)
+        current_personality = get_user_setting(
+            guild_id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
+        )
+        view = ResponseActions(
+            message.author.id, guild_id, user_message,
+            personality=current_personality,
+        )
+        sent = await send_channel_reply(message, answer, view=view)
+        await maybe_react(message, user_message)
+        await seed_feedback_reactions(sent)
     except Exception as error:
         logger.exception("Message processing failed (%s)", type(error).__name__)
         try:
@@ -890,16 +888,7 @@ async def process_ai_message(message, user_message):
                 await message.remove_reaction(loading, bot.user)
             except discord.HTTPException:
                 pass
-        active_requests.discard(key)
-        remaining = max(0, channel_pending.get(channel_id, 1) - 1)
-        if remaining:
-            channel_pending[channel_id] = remaining
-        else:
-            channel_pending.pop(channel_id, None)
-            # Don't leak a lock per channel forever.
-            lock = channel_locks.get(channel_id)
-            if lock is not None and not lock.locked():
-                channel_locks.pop(channel_id, None)
+        user_inflight.release(message.author.id)
 
 class ResponseActions(discord.ui.View):
     def __init__(self, owner_id, guild_id, original_prompt, personality):
@@ -1081,7 +1070,11 @@ async def on_message(message):
 
     user_text = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
     if user_text or message.attachments:
-        await process_ai_message(message, user_text)
+        # 5.2: each member gets their own task — answered in parallel,
+        # nobody waits in a queue behind another member.
+        task = asyncio.create_task(process_ai_message(message, user_text))
+        chat_tasks.add(task)
+        task.add_done_callback(chat_tasks.discard)
 
 
 async def offer_builder_in_chat(interaction, user_text):
@@ -1148,19 +1141,18 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
             sent = await interaction.followup.send(part, wait=True)
         save_exchange(guild_id, user_id, message, reply)
         return
-    key = (guild_id, user_id)
-    if key in active_requests:
-        await interaction.followup.send(
-            "طلبك السابق لا يزال قيد المعالجة.", ephemeral=True
-        )
-        return
     wait = cooldown_wait(user_id)
     if wait > 0:
         await interaction.followup.send(
             f"انتظر {wait:.0f} ثواني قبل الطلب الجاي.", ephemeral=True
         )
         return
-    active_requests.add(key)
+    if not user_inflight.try_acquire(user_id):
+        await interaction.followup.send(
+            "عندك طلبات كثيرة شغالة عندي الحين 😄 خلّص واحد منها وارجع لي.",
+            ephemeral=True,
+        )
+        return
     try:
         images = []
         if image and (image.content_type or "").startswith("image/") and image.size <= Config.MAX_IMAGE_BYTES:
@@ -1256,7 +1248,7 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
         logger.exception("/chat failed: %s", error)
         await interaction.followup.send(friendly_ai_error(error))
     finally:
-        active_requests.discard(key)
+        user_inflight.release(user_id)
 
 
 async def _fetch_web_results(query: str):
