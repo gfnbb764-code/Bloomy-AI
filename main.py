@@ -21,9 +21,13 @@ from core.intent import (
 from core.reactions import (
     ReactionGate, detect_reaction_request, pick_reaction,
 )
+from core import features as feat
+from core import ui as bui
+from core import music as music_mod
 from core.server_admin import (
-    claims_server_execution, execute_server_action, guard_server_claim,
-    parse_server_action,
+    claims_server_execution, detect_server_info_request,
+    execute_server_action, format_server_info, guard_server_claim,
+    parse_server_action, parse_text_confirmation, server_context_block,
 )
 
 
@@ -36,11 +40,15 @@ logger = logging.getLogger("BloomyAI")
 Config.validate()
 memory = Memory()
 brain = BloomyBrain()
+store = feat.FeatureStore()
+owner_last_active = {}
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.guilds = True
 intents.messages = True
+intents.members = True
+intents.voice_states = True  # 5.1 voice music  # welcome/autorole (enable Server Members intent in dev portal)
 
 MEMORY_MODES = {
     "short": {"name": "ذاكرة قصيرة", "limit": 30},
@@ -50,7 +58,7 @@ MEMORY_MODES = {
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
-BLOOMY_VERSION = "4.0.4"
+BLOOMY_VERSION = "5.1"
 reaction_gate = ReactionGate(
     chance=Config.REACTION_CHANCE,
     cooldown_seconds=Config.REACTION_COOLDOWN_SECONDS,
@@ -58,6 +66,10 @@ reaction_gate = ReactionGate(
 active_requests = set()
 channel_locks = {}
 channel_pending = {}
+# Pending ✅/❌ confirmations keyed (guild_id, channel_id, user_id) so a
+# typed «نفذ»/«نعم» works even if the button is missed.
+pending_confirmations = {}
+CONFIRM_TIMEOUT_SECONDS = 600  # 10 minutes, was 60 (button vanished)
 
 
 def cooldown_wait(user_id):
@@ -182,10 +194,18 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True, 
 
     instructions = []
     if guild_id:
+        guild_obj = bot.get_guild(guild_id) if "bot" in globals() else None
+        context = server_context_block(guild_obj)
+        if context:
+            instructions.append(context)
         server_instructions = get_guild_setting(guild_id, "instructions", "")
         if server_instructions:
             instructions.append("SERVER INSTRUCTIONS:\n" + server_instructions)
 
+    if Config.FACTS_ENABLED:
+        block = feat.facts_prompt_block(store.facts(guild_id, user_id))
+        if block:
+            instructions.append(block)
     user_instructions = get_user_setting(guild_id, user_id, "instructions", "")
     if user_instructions:
         instructions.append("USER INSTRUCTIONS:\n" + user_instructions)
@@ -446,21 +466,35 @@ async def run_server_action(action, guild, requester, current_channel=None,
 
 
 class ServerConfirmView(discord.ui.View):
-    """Confirmation buttons for destructive server actions.
+    """Confirmation buttons for builder/destructive server actions.
 
-    Only the original requester can click; times out after 60 seconds.
+    Only the original requester can confirm, by button OR by typing
+    «نفذ»/«نعم» in the same channel (text fallback). 10-minute timeout;
+    on expiry the message says how to re-request instead of silently
+    losing the button.
     """
 
     def __init__(self, action, guild, requester, current_channel, original_text):
-        super().__init__(timeout=60)
+        super().__init__(timeout=CONFIRM_TIMEOUT_SECONDS)
         self.action = action
         self.guild = guild
         self.requester = requester
         self.current_channel = current_channel
         self.original_text = original_text
         self.message = None
+        self.resolved = False
         if action.kind == "build_server":
             self.confirm.label = "✅ تنفيذ الكل"
+        self.key = (
+            guild.id if guild else 0,
+            current_channel.id if current_channel else 0,
+            requester.id,
+        )
+        pending_confirmations[self.key] = self
+
+    def _unregister(self):
+        if pending_confirmations.get(self.key) is self:
+            pending_confirmations.pop(self.key, None)
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.requester.id:
@@ -470,9 +504,12 @@ class ServerConfirmView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="✅ تنفيذ", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction, button):
-        await interaction.response.defer()
+    async def execute_once(self):
+        """Run the action exactly once; returns result message or None."""
+        if self.resolved:
+            return None
+        self.resolved = True
+        self._unregister()
         result = await run_server_action(
             self.action, self.guild, self.requester,
             current_channel=self.current_channel, confirmed=True,
@@ -480,28 +517,118 @@ class ServerConfirmView(discord.ui.View):
         save_exchange(
             self.guild.id, self.requester.id, self.original_text, result.message
         )
-        await interaction.edit_original_response(content=result.message, view=None)
         self.stop()
+        return result.message
 
-    @discord.ui.button(label="❌ إلغاء", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction, button):
+    async def cancel_once(self):
+        if self.resolved:
+            return None
+        self.resolved = True
+        self._unregister()
         save_exchange(
             self.guild.id, self.requester.id, self.original_text,
             "تم إلغاء إجراء إدارة السيرفر.",
         )
-        await interaction.response.edit_message(
-            content="❌ تم الإلغاء، ما نفّذت شي.", view=None
-        )
         self.stop()
+        return "❌ تم الإلغاء، ما نفّذت شي."
+
+    @discord.ui.button(label="✅ تنفيذ", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        await interaction.response.defer()
+        message = await self.execute_once()
+        if message is not None:
+            await interaction.edit_original_response(content=message, view=None)
+
+    @discord.ui.button(label="❌ إلغاء", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        message = await self.cancel_once()
+        if message is not None:
+            await interaction.response.edit_message(content=message, view=None)
 
     async def on_timeout(self):
-        if self.message is not None:
-            try:
-                await self.message.edit(
-                    content="⌛ انتهت مهلة التأكيد، ما نفّذت شي.", view=None
-                )
-            except discord.HTTPException:
-                pass
+        self._unregister()
+        if self.resolved or self.message is None:
+            return
+        self.resolved = True
+        try:
+            await self.message.edit(
+                content=(
+                    "⌛ انتهت مهلة التأكيد (10 دقائق)، ما نفّذت شي.\n"
+                    f"إذا لسى تبغاه، اكتب ثاني: «{self.original_text}» "
+                    "وبيطلع لك زر التأكيد من جديد."
+                ),
+                view=None,
+            )
+        except discord.HTTPException:
+            pass
+
+
+def confirmation_footer(action):
+    label = "✅ تنفيذ الكل" if action.kind == "build_server" else "✅ تنفيذ"
+    return (f"\nاضغط {label} أو ❌ إلغاء، أو اكتب «نفذ» هنا "
+            "(عندك 10 دقائق).")
+
+
+async def send_server_confirmation(message, action, guild, requester,
+                                   current_channel, original_text, text):
+    """Send a plan/confirmation with the view ALWAYS attached.
+
+    Long text is chunked and the buttons ride on the LAST chunk, so the
+    ✅ button can never be lost to the 2000-char limit.
+    """
+    view = ServerConfirmView(action, guild, requester, current_channel,
+                             original_text)
+    sent = await send_channel_reply(
+        message, text + confirmation_footer(action), view=view
+    )
+    view.message = sent
+    return sent
+
+
+async def send_server_confirmation_interaction(interaction, action, text,
+                                               original_text):
+    view = ServerConfirmView(
+        action, interaction.guild, interaction.user,
+        interaction.channel, original_text,
+    )
+    sent = None
+    chunks = chunk_text(text + confirmation_footer(action))
+    for index, part in enumerate(chunks):
+        sent = await interaction.followup.send(
+            part, view=view if index == len(chunks) - 1 else None, wait=True,
+        )
+    view.message = sent
+    return sent
+
+
+async def handle_text_confirmation(message, user_text):
+    """Typed «نفذ»/«لا» resolving a pending confirmation. True if handled."""
+    decision = parse_text_confirmation(user_text)
+    if decision is None:
+        return False
+    key = (
+        message.guild.id if message.guild else 0,
+        message.channel.id,
+        message.author.id,
+    )
+    view = pending_confirmations.get(key)
+    if view is None:
+        return False
+    async with message.channel.typing():
+        result_text = await (view.execute_once() if decision
+                             else view.cancel_once())
+    if result_text is None:
+        return True
+    sent = await send_channel_reply(message, result_text)
+    # Remove the now-dead buttons from the plan message too.
+    if view.message is not None:
+        try:
+            await view.message.edit(view=None)
+        except discord.HTTPException:
+            pass
+    await maybe_react(message, user_text,
+                      forced_emoji="🛡️" if decision else "❌")
+    return True
 
 
 async def offer_real_server_builder(message, user_text):
@@ -526,15 +653,10 @@ async def offer_real_server_builder(message, user_text):
         current_channel=message.channel,
     )
     if result.status == "confirm_needed":
-        view = ServerConfirmView(
-            action, message.guild, message.author, message.channel, user_text,
+        await send_server_confirmation(
+            message, action, message.guild, message.author,
+            message.channel, user_text, correction + "\n\n" + result.message,
         )
-        sent = await message.reply(
-            correction + "\n\n" + result.message
-            + "\nاضغط ✅ تنفيذ الكل أو ❌ إلغاء (عندك 60 ثانية).",
-            view=view, mention_author=False,
-        )
-        view.message = sent
     else:
         text = correction + "\n\n" + result.message
         await send_channel_reply(message, text)
@@ -543,6 +665,23 @@ async def offer_real_server_builder(message, user_text):
 
 async def process_ai_message(message, user_message):
     guild_id = message.guild.id if message.guild else 0
+    # Typed confirmation for a pending plan («نفذ» / «لا») — before
+    # cooldown/AI so the fallback always works.
+    if await handle_text_confirmation(message, user_message):
+        return
+    # Server awareness («وش تقدر تشوف بالسيرفر؟») from real guild data,
+    # deterministic — never the LLM guessing/nonsense.
+    info_kind = detect_server_info_request(user_message)
+    if info_kind:
+        reply = format_server_info(message.guild, info_kind)
+        await send_channel_reply(message, reply)
+        save_exchange(guild_id, message.author.id, user_message, reply)
+        await maybe_react(message, user_message, forced_emoji="👀")
+        return
+    if await natural_voice_request(message, user_message):
+        return
+    if await natural_feature_request(message, user_message):
+        return
     # Explicit reaction request («سوي لي رياكشن»): just do it, no AI
     # cooldown, no chance roll, no LLM saying it cannot.
     requested = detect_reaction_request(user_message)
@@ -614,16 +753,11 @@ async def process_ai_message(message, user_message):
                         current_channel=message.channel,
                     )
                 if result.status == "confirm_needed":
-                    view = ServerConfirmView(
-                        server_action, message.guild, message.author,
-                        message.channel, user_message,
+                    await send_server_confirmation(
+                        message, server_action, message.guild,
+                        message.author, message.channel, user_message,
+                        result.message,
                     )
-                    sent = await message.reply(
-                        result.message + "\nاضغط ✅ تنفيذ أو ❌ إلغاء "
-                        "(عندك 60 ثانية).",
-                        view=view, mention_author=False,
-                    )
-                    view.message = sent
                 else:
                     await send_channel_reply(message, result.message)
                     save_exchange(
@@ -690,7 +824,7 @@ async def process_ai_message(message, user_message):
             if message.guild:
                 active_speakers = set()
                 async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
-                    if not prior.author.bot and (prior.content.strip() or prior.attachments):
+                    if not prior.author.bot and prior.author.id != message.author.id and (prior.content.strip() or prior.attachments):
                         body = prior.content[:500] or "[مرفق صورة]"
                         group_lines.append(f"{prior.author.display_name}: {body}")
                         active_speakers.add(prior.author.id)
@@ -795,6 +929,42 @@ class ResponseActions(discord.ui.View):
                 self.guild_id, self.owner_id, self.original_prompt,
                 save_history=False, personality_override=self.personality,
             )
+            if claims_server_execution(answer):
+                guild_obj = bot.get_guild(self.guild_id) if self.guild_id else None
+                if guild_obj is not None and Config.SERVER_MANAGEMENT:
+                    action = parse_server_action("اصنع كل شي")
+                    result = await run_server_action(
+                        action, guild_obj, interaction.user,
+                        current_channel=interaction.channel,
+                    )
+                    if result.status == "confirm_needed":
+                        view = ServerConfirmView(
+                            action, guild_obj, interaction.user,
+                            interaction.channel, self.original_prompt,
+                        )
+                        text = (guard_server_claim(answer) + "\n\n"
+                                + result.message
+                                + confirmation_footer(action))
+                        chunks = chunk_text(text)
+                        await interaction.message.edit(
+                            content=chunks[0],
+                            view=view if len(chunks) == 1 else None,
+                        )
+                        sent = interaction.message
+                        for extra in chunks[1:]:
+                            sent = await interaction.followup.send(
+                                extra,
+                                view=view if extra is chunks[-1] else None,
+                                wait=True,
+                            )
+                        view.message = sent
+                        return
+                answer = guard_server_claim(answer)
+                chunks = chunk_text(answer)
+                await interaction.message.edit(content=chunks[0], view=self)
+                for extra in chunks[1:]:
+                    await interaction.followup.send(extra)
+                return
             guarded = await guard_ai_answer(
                 answer, self.original_prompt, self.guild_id, self.owner_id,
             )
@@ -818,6 +988,10 @@ class ResponseActions(discord.ui.View):
         except Exception as error:
             await interaction.followup.send(friendly_ai_error(error), ephemeral=True)
 
+    @discord.ui.button(label="نكتة", style=discord.ButtonStyle.secondary, emoji="😂")
+    async def quick_joke(self, interaction, button):
+        await interaction.response.send_message(feat.fun_result("joke"))
+
     @discord.ui.button(label="شخصياتي", style=discord.ButtonStyle.secondary, emoji="🎭")
     async def edit_personality(self, interaction, button):
         await interaction.response.send_message("افتح `/personalities` لتغيير شخصيتك. الشخصيات المشتركة لا يمكن تعديلها من هذا الزر.", ephemeral=True)
@@ -825,6 +999,7 @@ class ResponseActions(discord.ui.View):
 
 class BloomyBot(commands.Bot):
     async def setup_hook(self):
+        start_background_tasks()
         synced = await self.tree.sync()
         logger.info("Synced %s application commands", len(synced))
 
@@ -840,6 +1015,13 @@ bot = BloomyBot(
     command_prefix=commands.when_mentioned,
     intents=intents,
 )
+music_manager = music_mod.MusicManager(
+    bot,
+    idle_seconds=Config.MUSIC_IDLE_SECONDS,
+    default_volume=max(0, min(100, Config.MUSIC_DEFAULT_VOLUME)) / 100,
+    max_queue=Config.MUSIC_MAX_QUEUE,
+    ffmpeg_path=Config.FFMPEG_PATH,
+)
 
 
 @bot.event
@@ -847,7 +1029,7 @@ async def on_ready():
     logger.info(
         "%s online | version=%s | user_id=%s | servers=%s | model=%s | "
         "auto_image=%s auto_search=%s server_mgmt=%s reactions=%s "
-        "feedback=%s image_model=%s",
+        "feedback=%s image_model=%s voice_available=%s",
         Config.BOT_NAME, BLOOMY_VERSION,
         bot.user.id if bot.user else "unknown",
         len(bot.guilds),
@@ -855,6 +1037,7 @@ async def on_ready():
         Config.AUTO_IMAGE, Config.AUTO_SEARCH, Config.SERVER_MANAGEMENT,
         Config.REACTIONS_ENABLED, Config.FEEDBACK_REACTIONS,
         Config.CF_IMAGE_MODEL,
+        music_mod.voice_available(Config.FFMPEG_PATH)[0],
     )
 
 
@@ -878,6 +1061,15 @@ async def on_message(message):
         return
 
     if message.guild:
+        if await feature_message_hooks(message):
+            return
+        # A typed «نفذ» for a pending plan works without mentioning Bloomy.
+        plain = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+        if parse_text_confirmation(plain) is not None and (
+                message.guild.id, message.channel.id, message.author.id
+        ) in pending_confirmations:
+            await handle_text_confirmation(message, plain)
+            return
         mentioned = bot.user in message.mentions
         channel_id = memory.get_bot_channel(message.guild.id)
         auto_reply = str(
@@ -913,16 +1105,10 @@ async def offer_builder_in_chat(interaction, user_text):
         current_channel=interaction.channel,
     )
     if result.status == "confirm_needed":
-        view = ServerConfirmView(
-            action, interaction.guild, interaction.user,
-            interaction.channel, user_text,
+        await send_server_confirmation_interaction(
+            interaction, action, correction + "\n\n" + result.message,
+            user_text,
         )
-        sent = await interaction.followup.send(
-            correction + "\n\n" + result.message
-            + "\nاضغط ✅ تنفيذ الكل أو ❌ إلغاء (عندك 60 ثانية).",
-            view=view, wait=True,
-        )
-        view.message = sent
     else:
         text = correction + "\n\n" + result.message
         await interaction.followup.send(text)
@@ -954,6 +1140,14 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
             )
         save_exchange(guild_id, user_id, message, reaction_reply(requested))
         return
+    info_kind = detect_server_info_request(message)
+    if info_kind:
+        reply = format_server_info(interaction.guild, info_kind)
+        sent = None
+        for part in chunk_text(reply):
+            sent = await interaction.followup.send(part, wait=True)
+        save_exchange(guild_id, user_id, message, reply)
+        return
     key = (guild_id, user_id)
     if key in active_requests:
         await interaction.followup.send(
@@ -981,16 +1175,9 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
                 current_channel=interaction.channel,
             )
             if result.status == "confirm_needed":
-                view = ServerConfirmView(
-                    server_action, interaction.guild, interaction.user,
-                    interaction.channel, message,
+                await send_server_confirmation_interaction(
+                    interaction, server_action, result.message, message,
                 )
-                sent = await interaction.followup.send(
-                    result.message + "\nاضغط ✅ تنفيذ أو ❌ إلغاء "
-                    "(عندك 60 ثانية).",
-                    view=view, wait=True,
-                )
-                view.message = sent
             else:
                 await interaction.followup.send(result.message)
                 save_exchange(guild_id, user_id, message, result.message)
@@ -1208,7 +1395,7 @@ async def setup(interaction: discord.Interaction, channel: discord.TextChannel):
             "الرد على المنشن: مفعّل\n"
             "الرد التلقائي في الروم المحدد: مفعّل"
         ),
-        color=discord.Color.blurple(),
+        color=bui.BRAND,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -1481,7 +1668,7 @@ async def personalities(interaction: discord.Interaction):
             "اختر شخصية لتفعيلها على حسابك.\n"
             "إنشاء وتعديل وحذف الشخصيات المخصصة متاح لإدارة السيرفر فقط."
         ),
-        color=discord.Color.blurple(),
+        color=bui.BRAND,
     )
     await interaction.response.send_message(
         embed=embed, view=panel, ephemeral=True
@@ -1612,7 +1799,7 @@ async def profile(interaction: discord.Interaction):
     mode = memory.get_memory_mode(guild_id, user_id)
     embed = discord.Embed(
         title="🌸 ملف Bloomy AI",
-        color=discord.Color.blurple(),
+        color=bui.BRAND,
     )
     embed.add_field(
         name="اللغة", value=memory.get_language(guild_id, user_id)
@@ -1653,7 +1840,7 @@ async def model_command(interaction: discord.Interaction):
     embed = discord.Embed(
         title="🧠 نموذج Bloomy AI الحالي",
         description=brain.describe_route(),
-        color=discord.Color.blurple(),
+        color=bui.BRAND,
     )
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -1742,7 +1929,7 @@ async def models_command(interaction: discord.Interaction):
             + "\n\n**💳 Workers Paid فقط:**\n"
             + "\n".join(paid_lines)
         )[:4000],
-        color=discord.Color.blurple(),
+        color=bui.BRAND,
     )
     view = ModelSelectView(guild_id, active) if guild_id else None
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -1755,7 +1942,7 @@ async def stats_command(interaction: discord.Interaction):
     hours, rem = divmod(uptime, 3600)
     minutes, seconds = divmod(rem, 60)
     last = stats["last_latency"]
-    embed = discord.Embed(title="📊 إحصائيات Bloomy AI", color=discord.Color.blurple())
+    embed = discord.Embed(title="📊 إحصائيات Bloomy AI", color=bui.BRAND)
     embed.add_field(name="مدة التشغيل", value=f"{hours}س {minutes}د {seconds}ث")
     embed.add_field(name="طلبات AI", value=str(stats["requests"]))
     embed.add_field(name="نجحت / فشلت", value=f"{stats['successes']} / {stats['failures']}")
@@ -1781,28 +1968,861 @@ async def stats_command(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+
+# ======================================================================
+# BloomyAI 5.0 features: check-ins, reminders, welcome, XP, fun,
+# utility, automod-lite, user facts, giveaways, polls, permissions,
+# bot profile / nicknames. Logic in core/features.py, embeds in core/ui.py.
+# ======================================================================
+
+import datetime as _dt
+
+_recent_by_author = {}
+
+
+def _guild_bool(guild_id, key, default):
+    raw = get_guild_setting(guild_id, key, "")
+    if raw == "":
+        return default
+    return str(raw).lower() in ("1", "true", "yes", "on")
+
+
+def _is_guild_admin(member):
+    perms = getattr(member, "guild_permissions", None)
+    return bool(perms and (perms.administrator or perms.manage_guild))
+
+
+async def feature_message_hooks(message):
+    """Automod + XP + facts + owner-activity. True = message consumed."""
+    guild = message.guild
+    if guild.owner_id == message.author.id:
+        owner_last_active[guild.id] = time.time()
+    # Automod lite (off by default, owner/admins whitelisted).
+    if (_guild_bool(guild.id, "automod", Config.AUTOMOD_DEFAULT)
+            and message.author.id != guild.owner_id
+            and not _is_guild_admin(message.author)):
+        key = (guild.id, message.author.id)
+        recent = _recent_by_author.get(key, [])
+        reason = feat.automod_check(message.content, recent)
+        _recent_by_author[key] = (recent + [message.content])[-5:]
+        if reason:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            warn = {"invite": "روابط الدعوات ممنوعة هنا 🚫",
+                    "caps": "هدّي الكابس شوي 😄",
+                    "spam": "لا تكرر نفس الرسالة 🙏",
+                    "links": "روابط كثيرة مرة وحدة 🚫"}[reason]
+            try:
+                await message.channel.send(f"{message.author.mention} {warn}",
+                                           delete_after=8)
+            except discord.HTTPException:
+                pass
+            brain.stats["automod_actions"] = brain.stats.get("automod_actions", 0) + 1
+            return True
+    # User facts («اسمي/احب/اكره») — silent learning.
+    if Config.FACTS_ENABLED and message.content:
+        for fact in feat.extract_facts(message.content):
+            store.add_fact(guild.id, message.author.id, fact)
+    # XP / leveling.
+    if Config.XP_ENABLED and message.content.strip():
+        result = store.award_xp(guild.id, message.author.id,
+                                Config.XP_PER_MESSAGE, Config.XP_COOLDOWN_SECONDS)
+        if result and result["leveled_up"] and result["level"] > 0:
+            try:
+                await message.channel.send(embed=bui.make_embed(
+                    "🎉 مستوى جديد!",
+                    f"{message.author.mention} وصل مستوى **{result['level']}** 🏆"))
+            except discord.HTTPException:
+                pass
+    return False
+
+
+@bot.event
+async def on_member_join(member):
+    guild = member.guild
+    if not (Config.WELCOME_ENABLED and _guild_bool(guild.id, "welcome", True)):
+        return
+    channel_id = get_guild_setting(guild.id, "welcome_channel", "")
+    channel = guild.get_channel(int(channel_id)) if str(channel_id).isdigit() else None
+    if channel is None:
+        channel = guild.system_channel or next(
+            (c for c in guild.text_channels
+             if c.permissions_for(guild.me).send_messages), None)
+    if channel is not None:
+        text = get_guild_setting(guild.id, "welcome_text", "") or None
+        try:
+            await channel.send(
+                content=member.mention,
+                embed=bui.welcome_embed(member.display_name, guild.name, text,
+                                        member.display_avatar.url))
+        except discord.HTTPException:
+            pass
+    role_id = get_guild_setting(guild.id, "welcome_role", "")
+    if str(role_id).isdigit():
+        role = guild.get_role(int(role_id))
+        if role is not None:
+            try:
+                await member.add_roles(role, reason="Bloomy welcome auto-role")
+            except discord.HTTPException:
+                pass
+
+
+def _checkin_channel(guild):
+    cid = get_guild_setting(guild.id, "checkin_channel", "")
+    if str(cid).isdigit():
+        ch = guild.get_channel(int(cid))
+        if ch is not None:
+            return ch
+    bot_channel = memory.get_bot_channel(guild.id)
+    if bot_channel:
+        ch = guild.get_channel(bot_channel)
+        if ch is not None:
+            return ch
+    return guild.system_channel or next(
+        (c for c in guild.text_channels
+         if c.permissions_for(guild.me).send_messages), None)
+
+
+async def send_checkin(guild, manual=False):
+    owner = guild.owner
+    channel = _checkin_channel(guild)
+    if owner is None or channel is None:
+        return False
+    state = store.checkin_state(guild.id)
+    text = feat.pick_checkin(state["recent"])
+    if Config.CHECKIN_LLM and not manual:
+        try:
+            text = await brain.generate(
+                message="اكتب رسالة قصيرة مرحة بالعامية السعودية تسأل فيها صاحب "
+                        "السيرفر عن حاله ويومه، سطر واحد بس، بدون منشن.",
+                history=[], bot_name=Config.BOT_NAME)
+        except Exception:
+            pass
+    try:
+        await channel.send(f"{owner.mention} {text}")
+    except discord.HTTPException:
+        return False
+    now = time.time()
+    day = _dt.datetime.now(feat.RIYADH).strftime("%Y-%m-%d")
+    count = state["count"] + 1 if state["day"] == day else 1
+    store.save_checkin(
+        guild.id, now, day, count, state["recent"] + [text],
+        now + feat.next_checkin_delay(Config.CHECKIN_MIN_HOURS,
+                                      Config.CHECKIN_MAX_HOURS))
+    brain.stats["checkins"] = brain.stats.get("checkins", 0) + 1
+    return True
+
+
+async def _reminder_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            for r in store.due_reminders(time.time()):
+                channel = bot.get_channel(r["channel_id"])
+                if channel is not None:
+                    try:
+                        await channel.send(
+                            f"⏰ <@{r['user_id']}> تذكير: **{r['text']}**")
+                    except discord.HTTPException:
+                        pass
+        except Exception:
+            logger.exception("reminder loop")
+        await asyncio.sleep(30)
+
+
+async def _checkin_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            now = time.time()
+            now_dt = _dt.datetime.now(feat.RIYADH)
+            for guild in list(bot.guilds):
+                enabled = (Config.CHECKIN_ENABLED
+                           and _guild_bool(guild.id, "checkin", True))
+                state = store.checkin_state(guild.id)
+                if not state["next_at"]:
+                    store.save_checkin(
+                        guild.id, state["last_at"], state["day"], state["count"],
+                        state["recent"],
+                        now + feat.next_checkin_delay(Config.CHECKIN_MIN_HOURS,
+                                                      Config.CHECKIN_MAX_HOURS))
+                    continue
+                due, _why = feat.checkin_due(
+                    state, now, now_dt, owner_last_active.get(guild.id),
+                    enabled=enabled, quiet_start=Config.CHECKIN_QUIET_START,
+                    quiet_end=Config.CHECKIN_QUIET_END,
+                    cap=Config.CHECKIN_DAILY_CAP)
+                if due:
+                    await send_checkin(guild)
+        except Exception:
+            logger.exception("checkin loop")
+        await asyncio.sleep(60)
+
+
+async def _giveaway_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            for g in store.due_giveaways(time.time()):
+                channel = bot.get_channel(g["channel_id"])
+                winner = feat.pick_winner(g["entries"])
+                if channel is None:
+                    continue
+                if winner:
+                    text = (f"🎉 انتهى السحب على **{g['prize']}**! "
+                            f"الفائز: <@{winner}> مبروك 🏆")
+                else:
+                    text = f"🎁 انتهى السحب على **{g['prize']}** بدون مشاركين 😅"
+                try:
+                    await channel.send(text)
+                    if g["message_id"]:
+                        msg = await channel.fetch_message(g["message_id"])
+                        await msg.edit(embed=bui.make_embed("🎁 انتهى السحب", text),
+                                       view=None)
+                except discord.HTTPException:
+                    pass
+        except Exception:
+            logger.exception("giveaway loop")
+        await asyncio.sleep(30)
+
+
+def start_background_tasks():
+    for coro in (_reminder_loop, _checkin_loop, _giveaway_loop):
+        bot.loop.create_task(coro())
+
+
+async def natural_feature_request(message, user_message):
+    """Check-in control / reminders / fun / nickname by natural language."""
+    guild_id = message.guild.id if message.guild else 0
+    # Nickname («غير نكنيمي الى...» / «غير اسمك الى...»)
+    nick = feat.detect_nickname_request(user_message)
+    if nick and message.guild:
+        kind, name = nick
+        try:
+            if kind == "self":
+                await message.author.edit(nick=name)
+                reply = f"تم يا وحش، نكنيمك صار **{name}** 😎"
+            else:
+                if not (message.author.id == message.guild.owner_id
+                        or _is_guild_admin(message.author)):
+                    reply = "تغيير اسمي للإدارة بس 🙏"
+                else:
+                    await message.guild.me.edit(nick=name)
+                    reply = f"تم! اسمي بالسيرفر صار **{name}** 🌸"
+        except discord.HTTPException:
+            reply = "ما قدرت أغيّره، غالبًا التسلسل الهرمي للرتب يمنعني 🙏"
+        await message.reply(reply, mention_author=False)
+        save_exchange(guild_id, message.author.id, user_message, reply)
+        return True
+    # Check-in control (owner-focused).
+    ctrl = feat.detect_checkin_control(user_message)
+    if ctrl and message.guild:
+        if message.author.id != message.guild.owner_id and not _is_guild_admin(message.author):
+            reply = "التحكم بالمنشنات لصاحب السيرفر والإدارة بس 🙏"
+        elif ctrl == "now":
+            ok = await send_checkin(message.guild, manual=True)
+            reply = "تم، منشنتك وسألت عنك 👋" if ok else "ما لقيت روم أمنشنك فيه 🙏"
+        elif ctrl == "off":
+            set_guild_setting(guild_id, "checkin", "false")
+            reply = "تمام، وقفت المنشنات والسؤال عنك 🤐 قل «اسأل عني كل شوي» إذا بغيتها ترجع."
+        elif ctrl == "on":
+            set_guild_setting(guild_id, "checkin", "true")
+            reply = "أبشر! بأمنشنك وأسأل عنك من وقت لوقت 👋"
+        else:
+            state = store.checkin_state(guild_id)
+            on = _guild_bool(guild_id, "checkin", True) and Config.CHECKIN_ENABLED
+            reply = (f"المنشنات: {'شغالة ✅' if on else 'مطفية ❌'} | "
+                     f"اليوم: {state['count']}/{Config.CHECKIN_DAILY_CAP} | "
+                     f"هدوء ليلي {Config.CHECKIN_QUIET_START}:00–{Config.CHECKIN_QUIET_END}:00")
+        await message.reply(reply, mention_author=False)
+        save_exchange(guild_id, message.author.id, user_message, reply)
+        return True
+    # Reminders.
+    if Config.REMINDERS_ENABLED:
+        parsed = feat.parse_reminder(user_message)
+        if parsed:
+            due, what = parsed
+            store.add_reminder(guild_id, message.channel.id,
+                               message.author.id, what, due)
+            when = _dt.datetime.fromtimestamp(due, feat.RIYADH).strftime("%Y-%m-%d %H:%M")
+            reply = f"⏰ تم! بأذكرك بـ**{what}** الساعة {when} (بتوقيت السعودية)."
+            await message.reply(reply, mention_author=False)
+            save_exchange(guild_id, message.author.id, user_message, reply)
+            return True
+    # Fun.
+    kind = feat.detect_fun(user_message)
+    if kind:
+        reply = feat.fun_result(kind)
+        await message.reply(reply, mention_author=False)
+        save_exchange(guild_id, message.author.id, user_message, reply)
+        await maybe_react(message, user_message, forced_emoji="🎲")
+        return True
+    return False
+
+
+# ------------------------------------------------------------- poll/giveaway views
+
+class PollView(discord.ui.View):
+    def __init__(self, question, options):
+        super().__init__(timeout=86400)
+        self.question, self.options = question, options
+        self.votes = [0] * len(options)
+        self.voters = {}
+        for i, opt in enumerate(options):
+            btn = discord.ui.Button(label=opt[:80], style=discord.ButtonStyle.primary)
+
+            async def cb(interaction, i=i):
+                prev = self.voters.get(interaction.user.id)
+                if prev == i:
+                    await interaction.response.send_message("صوتك مسجل أصلًا 👍", ephemeral=True)
+                    return
+                if prev is not None:
+                    self.votes[prev] -= 1
+                self.votes[i] += 1
+                self.voters[interaction.user.id] = i
+                await interaction.response.edit_message(
+                    embed=bui.poll_embed(self.question, self.options, self.votes), view=self)
+            btn.callback = cb
+            self.add_item(btn)
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self, giveaway_id):
+        super().__init__(timeout=None)
+        self.giveaway_id = giveaway_id
+
+    @discord.ui.button(label="🎉 شارك", style=discord.ButtonStyle.success,
+                       custom_id="bloomy_giveaway_join")
+    async def join(self, interaction, button):
+        result = store.enter_giveaway(self.giveaway_id, interaction.user.id)
+        if result is None:
+            msg = "السحب انتهى خلاص 🎁"
+        elif result:
+            msg = "تم دخولك السحب، بالتوفيق 🍀"
+        else:
+            msg = "أنت داخل أصلًا 👍"
+        await interaction.response.send_message(msg, ephemeral=True)
+
+
+class HelpView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=600)
+        select = discord.ui.Select(placeholder="اختر قسم المساعدة",
+                                   options=bui.help_menu_options())
+
+        async def cb(interaction):
+            await interaction.response.edit_message(
+                embed=bui.help_embed(select.values[0]), view=self)
+        select.callback = cb
+        self.add_item(select)
+
+
+class PagerView(discord.ui.View):
+    def __init__(self, title, lines, per_page=10):
+        super().__init__(timeout=600)
+        self.title, self.lines, self.per_page, self.page = title, lines, per_page, 0
+
+    def embed(self):
+        items, page, pages = bui.paginate(self.lines, self.page, self.per_page)
+        self.page = page
+        return bui.make_embed(self.title, "\n".join(items) or "—",
+                              footer=f"{bui.FOOTER} | صفحة {page+1}/{pages}")
+
+    @discord.ui.button(label="◀ السابق", style=discord.ButtonStyle.secondary)
+    async def prev(self, interaction, button):
+        self.page -= 1
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="التالي ▶", style=discord.ButtonStyle.secondary)
+    async def nxt(self, interaction, button):
+        self.page += 1
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+
+# ------------------------------------------------------------- 5.0 commands
+
+@bot.tree.command(name="checkin", description="التحكم بمنشنات السؤال عن صاحب السيرفر")
+@app_commands.choices(action=[
+    app_commands.Choice(name="الحالة", value="status"),
+    app_commands.Choice(name="تشغيل", value="on"),
+    app_commands.Choice(name="إيقاف", value="off"),
+    app_commands.Choice(name="منشني الحين", value="now")])
+async def checkin_cmd(interaction: discord.Interaction, action: app_commands.Choice[str]):
+    if not interaction.guild:
+        await interaction.response.send_message("داخل سيرفر بس 🙏", ephemeral=True); return
+    if action.value in ("on", "off", "now") and not (
+            interaction.user.id == interaction.guild.owner_id or _is_guild_admin(interaction.user)):
+        await interaction.response.send_message("لصاحب السيرفر والإدارة بس 🙏", ephemeral=True); return
+    if action.value == "on":
+        set_guild_setting(interaction.guild_id, "checkin", "true")
+        text = "أبشر! المنشنات والسؤال عنك شغالة 👋"
+    elif action.value == "off":
+        set_guild_setting(interaction.guild_id, "checkin", "false")
+        text = "تمام، وقفتها 🤐"
+    elif action.value == "now":
+        ok = await send_checkin(interaction.guild, manual=True)
+        text = "تم، منشنتك وسألت عنك 👋" if ok else "ما لقيت روم مناسب 🙏"
+    else:
+        state = store.checkin_state(interaction.guild_id)
+        on = _guild_bool(interaction.guild_id, "checkin", True) and Config.CHECKIN_ENABLED
+        text = (f"الحالة: {'شغالة ✅' if on else 'مطفية ❌'}\n"
+                f"اليوم: {state['count']}/{Config.CHECKIN_DAILY_CAP}\n"
+                f"كل {Config.CHECKIN_MIN_HOURS:g}–{Config.CHECKIN_MAX_HOURS:g} ساعات تقريبًا، "
+                f"هدوء {Config.CHECKIN_QUIET_START}:00–{Config.CHECKIN_QUIET_END}:00 بتوقيت السعودية")
+    await interaction.response.send_message(
+        embed=bui.make_embed("👋 السؤال عنك", text), ephemeral=True)
+
+
+@bot.tree.command(name="remind", description="تذكير بعد مدة (مثال: 10m / ساعة / بكرة الساعة 5)")
+@app_commands.describe(when="متى؟ مثال: 10m أو ساعة أو بكرة الساعة 5", text="نص التذكير")
+async def remind_cmd(interaction: discord.Interaction, when: str, text: str):
+    parsed = feat.parse_reminder(f"ذكرني {when} {text}") or (
+        (time.time() + feat.parse_duration(when), text) if feat.parse_duration(when) else None)
+    if not parsed:
+        await interaction.response.send_message(
+            embed=bui.error_embed("ما فهمت الوقت", "جرّب: `10m` أو `ساعة` أو `بكرة الساعة 5`"),
+            ephemeral=True); return
+    due, what = parsed
+    store.add_reminder(interaction.guild_id or 0, interaction.channel_id,
+                       interaction.user.id, what, due)
+    when_txt = _dt.datetime.fromtimestamp(due, feat.RIYADH).strftime("%Y-%m-%d %H:%M")
+    await interaction.response.send_message(
+        embed=bui.success_embed("تم التذكير", f"⏰ **{what}** — {when_txt} (السعودية)"),
+        ephemeral=True)
+
+
+@bot.tree.command(name="welcome", description="إعداد رسالة الترحيب بالأعضاء الجدد")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.choices(action=[
+    app_commands.Choice(name="إعداد", value="setup"),
+    app_commands.Choice(name="إيقاف", value="off"),
+    app_commands.Choice(name="تشغيل", value="on")])
+@app_commands.describe(channel="روم الترحيب", text="نص الترحيب ({user} و {server})",
+                       role="رول تلقائي اختياري")
+async def welcome_cmd(interaction: discord.Interaction, action: app_commands.Choice[str],
+                      channel: discord.TextChannel = None, text: str = None,
+                      role: discord.Role = None):
+    if action.value == "off":
+        set_guild_setting(interaction.guild_id, "welcome", "false")
+        msg = "وقفنا الترحيب 🤐"
+    else:
+        set_guild_setting(interaction.guild_id, "welcome", "true")
+        if channel:
+            set_guild_setting(interaction.guild_id, "welcome_channel", channel.id)
+        if text:
+            set_guild_setting(interaction.guild_id, "welcome_text", text)
+        if role:
+            set_guild_setting(interaction.guild_id, "welcome_role", role.id)
+        msg = "تم إعداد الترحيب 👋" + (f" في {channel.mention}" if channel else "")
+    await interaction.response.send_message(embed=bui.success_embed("الترحيب", msg), ephemeral=True)
+
+
+@bot.tree.command(name="automod", description="فلتر روابط الدعوات/السبام/الكابس")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.choices(action=[
+    app_commands.Choice(name="تشغيل", value="on"),
+    app_commands.Choice(name="إيقاف", value="off")])
+async def automod_cmd(interaction: discord.Interaction, action: app_commands.Choice[str]):
+    set_guild_setting(interaction.guild_id, "automod",
+                      "true" if action.value == "on" else "false")
+    await interaction.response.send_message(embed=bui.success_embed(
+        "الأوتومود", "شغال 🛡️ (الأونر والإدارة مستثنون)" if action.value == "on" else "مطفي 🤐"),
+        ephemeral=True)
+
+
+@bot.tree.command(name="rank", description="مستواك وXP")
+@app_commands.describe(member="عضو آخر (اختياري)")
+async def rank_cmd(interaction: discord.Interaction, member: discord.Member = None):
+    target = member or interaction.user
+    data = store.get_xp(interaction.guild_id or 0, target.id)
+    level, in_level, needed = feat.xp_progress(data["xp"])
+    rank = store.rank_of(interaction.guild_id or 0, target.id)
+    await interaction.response.send_message(embed=bui.rank_embed(
+        target.display_name, level, data["xp"], in_level, needed,
+        data.get("messages", 0), rank, target.display_avatar.url))
+
+
+@bot.tree.command(name="leaderboard", description="لوحة صدارة XP")
+async def leaderboard_cmd(interaction: discord.Interaction):
+    rows = []
+    for r in store.leaderboard(interaction.guild_id or 0, 10):
+        member = interaction.guild.get_member(r["user_id"]) if interaction.guild else None
+        rows.append((member.display_name if member else str(r["user_id"]),
+                     r["level"], r["xp"]))
+    await interaction.response.send_message(embed=bui.leaderboard_embed(rows))
+
+
+@bot.tree.command(name="poll", description="تصويت بأزرار")
+@app_commands.describe(question="السؤال", options="الخيارات مفصولة بـ | (2-5)")
+async def poll_cmd(interaction: discord.Interaction, question: str, options: str):
+    opts = [o.strip() for o in options.split("|") if o.strip()][:5]
+    if len(opts) < 2:
+        await interaction.response.send_message(
+            embed=bui.error_embed("خيارين على الأقل", "مثال: `إي | لا | يمكن`"), ephemeral=True)
+        return
+    await interaction.response.send_message(
+        embed=bui.poll_embed(question, opts, [0] * len(opts)), view=PollView(question, opts))
+
+
+@bot.tree.command(name="coin", description="ارم عملة")
+async def coin_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(feat.fun_result("coin"))
+
+
+@bot.tree.command(name="dice", description="ارم نرد")
+async def dice_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(feat.fun_result("dice"))
+
+
+@bot.tree.command(name="eightball", description="كرة الحظ")
+@app_commands.describe(question="سؤالك")
+async def eightball_cmd(interaction: discord.Interaction, question: str):
+    await interaction.response.send_message(f"🎱 {question}\n{feat.fun_result('8ball')}")
+
+
+@bot.tree.command(name="giveaway", description="سحب بجائزة")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(duration="المدة مثال 10m أو ساعة", prize="الجائزة")
+async def giveaway_cmd(interaction: discord.Interaction, duration: str, prize: str):
+    secs = feat.parse_duration(duration)
+    if not secs:
+        await interaction.response.send_message(
+            embed=bui.error_embed("ما فهمت المدة", "جرّب `10m` أو `ساعة`"), ephemeral=True)
+        return
+    ends = time.time() + secs
+    gid = store.add_giveaway(interaction.guild_id, interaction.channel_id,
+                             prize, ends, interaction.user.id)
+    ends_txt = _dt.datetime.fromtimestamp(ends, feat.RIYADH).strftime("%H:%M")
+    await interaction.response.send_message(
+        embed=bui.giveaway_embed(prize, ends_txt, [], interaction.user.display_name),
+        view=GiveawayView(gid))
+    msg = await interaction.original_response()
+    store.set_giveaway_message(gid, msg.id)
+
+
+@bot.tree.command(name="summarize", description="لخّص آخر رسائل الروم")
+@app_commands.describe(count="عدد الرسائل (10-100)")
+async def summarize_cmd(interaction: discord.Interaction, count: int = 50):
+    await interaction.response.defer(thinking=True)
+    lines = []
+    async for m in interaction.channel.history(limit=max(10, min(count, 100))):
+        if m.content.strip():
+            lines.append(f"{m.author.display_name}: {m.content[:300]}")
+    lines.reverse()
+    if not lines:
+        await interaction.followup.send("ما فيه رسائل ألخصها 😅"); return
+    answer = await brain.generate(
+        message="لخّص المحادثة ذي بالعامية السعودية بنقاط قصيرة، أهم المواضيع والقرارات:\n\n"
+                + "\n".join(lines)[-8000:],
+        history=[], bot_name=Config.BOT_NAME)
+    await interaction.followup.send(embed=bui.make_embed("📝 ملخص الروم", answer[:4000]))
+
+
+@bot.tree.command(name="translate", description="ترجم نص")
+@app_commands.describe(text="النص", to="اللغة الهدف مثال: English / عربي / Español")
+async def translate_cmd(interaction: discord.Interaction, text: str, to: str = "English"):
+    await interaction.response.defer(thinking=True)
+    answer = await brain.generate(
+        message=f"Translate the following to {to}. Output ONLY the translation, "
+                f"in a natural casual register:\n\n{text[:2000]}",
+        history=[], bot_name=Config.BOT_NAME)
+    await interaction.followup.send(embed=bui.make_embed("🌍 الترجمة", answer[:4000]))
+
+
+@bot.tree.command(name="quote", description="احفظ أو اعرض اقتباسات")
+@app_commands.choices(action=[
+    app_commands.Choice(name="حفظ آخر رسالة", value="save"),
+    app_commands.Choice(name="عرض", value="list")])
+async def quote_cmd(interaction: discord.Interaction, action: app_commands.Choice[str]):
+    if action.value == "list":
+        lines = [f"**{q['author']}**: {q['content']}"
+                 for q in store.quotes(interaction.guild_id or 0, 50)]
+        view = PagerView("💬 الاقتباسات", lines)
+        await interaction.response.send_message(embed=view.embed(), view=view)
+        return
+    target = None
+    async for m in interaction.channel.history(limit=10):
+        if not m.author.bot and m.content.strip():
+            target = m; break
+    if target is None:
+        await interaction.response.send_message("ما لقيت رسالة أحفظها 😅", ephemeral=True); return
+    store.add_quote(interaction.guild_id or 0, target.author.display_name,
+                    target.content, interaction.user.id)
+    await interaction.response.send_message(embed=bui.success_embed(
+        "انحفظ الاقتباس", f"**{target.author.display_name}**: {target.content[:500]}"))
+
+
+@bot.tree.command(name="memory", description="وش أتذكره عنك")
+@app_commands.choices(action=[
+    app_commands.Choice(name="عرض", value="view"),
+    app_commands.Choice(name="مسح", value="clear")])
+async def memory_cmd(interaction: discord.Interaction, action: app_commands.Choice[str]):
+    if action.value == "clear":
+        store.clear_facts(interaction.guild_id or 0, interaction.user.id)
+        await interaction.response.send_message(
+            embed=bui.success_embed("انمسحت", "نسيت كل الحقائق عنك 🧠"), ephemeral=True)
+        return
+    facts = store.facts(interaction.guild_id or 0, interaction.user.id)
+    await interaction.response.send_message(embed=bui.make_embed(
+        "🧠 وش أتذكره عنك",
+        "\n".join("- " + f for f in facts) or "لسى ما تعلمت عنك شي، قل لي «اسمي...» أو «احب...»"),
+        ephemeral=True)
+
+
+@bot.tree.command(name="permissions", description="فحص صلاحيات البوت ورابط أقصى صلاحية")
+async def permissions_cmd(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("داخل سيرفر بس 🙏", ephemeral=True); return
+    me = interaction.guild.me
+    granted = [name for name, value in me.guild_permissions if value]
+    audit = feat.permission_audit(granted)
+    pos = me.top_role.position
+    fields = [("Administrator", "✅ عندي أقصى صلاحية" if audit["administrator"] else "❌ لا", True),
+              ("موضع أعلى رول لي", str(pos), True)]
+    if audit["missing"]:
+        fields.append(("ناقصني", ", ".join(audit["missing"]), False))
+    fields.append(("رابط أقصى صلاحية (Administrator)",
+                   feat.invite_url(bot.user.id, administrator=True), False))
+    await interaction.response.send_message(embed=bui.make_embed(
+        "🛡️ صلاحياتي",
+        "Administrator هي أقصى صلاحية يدعمها ديسكورد. الرابط تحت يعيد دعوتي بها — "
+        "قرار صاحب السيرفر، وانتبه: صلاحية كاملة تعني ثقة كاملة بالبوت.",
+        fields=fields), ephemeral=True)
+
+
+@bot.tree.command(name="nickname", description="غيّر نكنيمك أو نكنيم عضو (إدارة)")
+@app_commands.describe(name="النكنيم الجديد", member="العضو (اختياري، للإدارة)")
+async def nickname_cmd(interaction: discord.Interaction, name: str,
+                       member: discord.Member = None):
+    target = member or interaction.user
+    if target.id != interaction.user.id and not _is_guild_admin(interaction.user):
+        await interaction.response.send_message("تغيير نكنيم غيرك للإدارة بس 🙏", ephemeral=True)
+        return
+    try:
+        await target.edit(nick=name[:32])
+        await interaction.response.send_message(embed=bui.success_embed(
+            "تم", f"نكنيم {target.mention} صار **{name[:32]}**"))
+    except discord.HTTPException:
+        await interaction.response.send_message(embed=bui.error_embed(
+            "ما قدرت", "غالبًا رتبته أعلى من رتبتي، ارفع رول البوت فوقه."), ephemeral=True)
+
+
+@bot.tree.command(name="botprofile", description="عدّل بروفايل البوت نفسه (اسم/حالة/نكنيم)")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(nickname="نكنيم البوت بالسيرفر", status="حالة البوت",
+                       avatar_url="رابط صورة جديدة للبوت")
+async def botprofile_cmd(interaction: discord.Interaction, nickname: str = None,
+                         status: str = None, avatar_url: str = None):
+    done = []
+    try:
+        if nickname and interaction.guild:
+            await interaction.guild.me.edit(nick=nickname[:32]); done.append("النكنيم")
+        if status:
+            await bot.change_presence(activity=discord.Game(name=status[:128]))
+            done.append("الحالة")
+        if avatar_url:
+            import httpx as _httpx
+            async with _httpx.AsyncClient(timeout=20) as client:
+                resp = await client.get(avatar_url)
+                resp.raise_for_status()
+            await bot.user.edit(avatar=resp.content)
+            done.append("الصورة")
+    except Exception as error:
+        await interaction.response.send_message(embed=bui.error_embed(
+            "ما اكتمل", f"{type(error).__name__}: تغيير اسم/صورة البوت له حد معدل من ديسكورد."),
+            ephemeral=True); return
+    await interaction.response.send_message(embed=bui.success_embed(
+        "بروفايلي", ("عدّلت: " + "، ".join(done)) if done else
+        "عطني شي أعدّله: نكنيم/حالة/رابط صورة. ملاحظة: ما أقدر أعدّل بروفايل حسابك أنت، ديسكورد يمنع ذا على كل البوتات."),
+        ephemeral=True)
+
+
+# ------------------------------------------------------------- 5.1 voice music
+
+async def handle_voice_request(guild, member, text_channel, req):
+    """Shared natural/slash voice handling. Returns (text, embed, view)."""
+    if not Config.MUSIC_ENABLED:
+        return "الموسيقى مطفية من إعداداتي الحين 🙏", None, None
+    if guild is None:
+        return "الفويس يحتاج سيرفر، ما يشتغل بالخاص 🙏", None, None
+    ok, reasons = music_mod.voice_available(Config.FFMPEG_PATH)
+    if not ok:
+        return ("ما أقدر أشغّل موسيقى الحين عشان الاستضافة ناقصها: "
+                + "، ".join(reasons) + " 🙏"), None, None
+    player = music_manager.player(guild.id)
+    player.text_channel = text_channel
+    vc = guild.voice_client
+
+    if req.action in ("skip", "stop", "pause", "resume", "leave",
+                      "queue", "nowplaying", "volume"):
+        if req.action == "queue":
+            return None, music_mod.queue_embed(player), None
+        if req.action == "nowplaying":
+            if player.current:
+                return None, music_mod.now_playing_embed(player.current, player), \
+                    music_mod.MusicControls(music_manager, guild.id)
+            return "ما فيه شي يشتغل الحين 🎧 قول «شغل اغنية عشوائية».", None, None
+        if req.action == "volume":
+            level = music_manager.set_volume(guild, req.volume)
+            return f"🔊 الصوت صار {level}%", None, None
+        if not vc or not vc.is_connected():
+            return "أنا مو بالفويس أصلًا 😄 قول «ادخل الفويس».", None, None
+        if req.action == "skip":
+            return ("⏭️ تخطيتها، اللي بعدها جاية" if music_manager.skip(guild)
+                    else "ما فيه شي يشتغل الحين"), None, None
+        if req.action == "stop":
+            await music_manager.stop(guild)
+            return "⏹️ وقفت الموسيقى وفضّيت القائمة", None, None
+        if req.action == "pause":
+            return ("⏸️ وقفتها مؤقتًا" if music_manager.pause(guild)
+                    else "ما فيه شي شغال أوقفه"), None, None
+        if req.action == "resume":
+            return ("▶️ كمّلنا" if music_manager.resume(guild)
+                    else "ما فيه شي موقوف أكمّله"), None, None
+        if req.action == "leave":
+            await music_manager.leave(guild)
+            return "طلعت من الفويس 👋 نادني إذا بغيتني أرجع.", None, None
+
+    # join / play family: pick the voice channel.
+    member_channel = member.voice.channel if getattr(member, "voice", None) else None
+    if vc and vc.is_connected() and not req.alone:
+        channel = vc.channel
+    elif member_channel is not None and not req.alone:
+        channel = member_channel
+    else:
+        channel = music_manager.pick_alone_channel(guild)
+    if channel is None:
+        return "ما لقيت روم فويس أقدر أدخله 🙏 سوّ روم صوتي أول.", None, None
+    if member_channel is None and not req.alone and req.action != "join" \
+            and not (vc and vc.is_connected()):
+        return ("ادخل روم فويس أول وأنا أجيك 🎧 أو قول "
+                "«ادخل فويس لحالك وشغل اغنية عشوائية»."), None, None
+    perms = channel.permissions_for(guild.me) if guild.me else None
+    if perms and not (perms.connect and perms.speak):
+        return f"ما عندي صلاحية أدخل/أتكلم في **{channel.name}** 🙏", None, None
+
+    try:
+        if req.action == "join":
+            await music_manager.join(guild, channel)
+            music_manager._schedule_idle(guild)
+            return f"دخلت **{channel.name}** 🎧 قول «شغل اغنية عشوائية» أو اطلب أغنية.", None, None
+        if req.action in ("join_random", "play_random") or not req.query:
+            status, track = await music_manager.play_random(
+                guild, channel, text_channel,
+                requester=member.display_name)
+        else:
+            status, track = await music_manager.play_query(
+                guild, channel, text_channel, req.query,
+                requester=member.display_name)
+    except Exception as error:
+        logger.warning("Voice playback failed: %s", error)
+        return "صار خطأ وأنا أحاول أشغّلها 🙏 جرّب ثاني أو أغنية ثانية.", None, None
+    if status == "not_found" or track is None:
+        return "ما لقيت الأغنية ذي 🙏 جرّب اسم ثاني أو رابط مباشر.", None, None
+    if status == "queue_full":
+        return "القائمة مليانة خلاص 😅 خلّص اللي فيها أول.", None, None
+    if status == "queued":
+        return (f"🎵 أضفتها للقائمة ({len(player.queue)}): **{track.title}**",
+                None, None)
+    return None, music_mod.now_playing_embed(track, player), \
+        music_mod.MusicControls(music_manager, guild.id)
+
+
+async def natural_voice_request(message, user_message):
+    req = music_mod.detect_voice_request(user_message)
+    if req is None:
+        return False
+    guild_id = message.guild.id if message.guild else 0
+    async with message.channel.typing():
+        text, embed, view = await handle_voice_request(
+            message.guild, message.author, message.channel, req)
+    if embed is not None:
+        await message.reply(embed=embed, view=view, mention_author=False)
+        save_exchange(guild_id, message.author.id, user_message,
+                      "[موسيقى بالفويس]")
+    else:
+        await message.reply(text, mention_author=False)
+        save_exchange(guild_id, message.author.id, user_message, text)
+    await maybe_react(message, user_message, forced_emoji="🎧")
+    return True
+
+
+async def _voice_slash(interaction, req):
+    await interaction.response.defer()
+    text, embed, view = await handle_voice_request(
+        interaction.guild, interaction.user, interaction.channel, req)
+    if embed is not None:
+        await interaction.followup.send(embed=embed, view=view)
+    else:
+        await interaction.followup.send(text)
+
+
+@bot.tree.command(name="join", description="يدخل روم الفويس حقك")
+async def join_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("join"))
+
+
+@bot.tree.command(name="leave", description="يطلع من الفويس")
+async def leave_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("leave"))
+
+
+@bot.tree.command(name="play", description="يشغل أغنية بالاسم أو الرابط")
+@app_commands.describe(query="اسم الأغنية أو رابطها")
+async def play_cmd(interaction: discord.Interaction, query: str):
+    await _voice_slash(interaction,
+                       music_mod.VoiceRequest("play", query=query))
+
+
+@bot.tree.command(name="random", description="يشغل أغنية عشوائية")
+async def random_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("play_random"))
+
+
+@bot.tree.command(name="skip", description="يتخطى الأغنية الحالية")
+async def skip_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("skip"))
+
+
+@bot.tree.command(name="stop", description="يوقف الموسيقى ويفضي القائمة")
+async def stop_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("stop"))
+
+
+@bot.tree.command(name="pause", description="إيقاف مؤقت")
+async def pause_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("pause"))
+
+
+@bot.tree.command(name="resume", description="يكمل التشغيل")
+async def resume_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("resume"))
+
+
+@bot.tree.command(name="queue", description="يعرض قائمة التشغيل")
+async def queue_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("queue"))
+
+
+@bot.tree.command(name="nowplaying", description="وش يشتغل الحين؟")
+async def nowplaying_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("nowplaying"))
+
+
+@bot.tree.command(name="volume", description="يضبط مستوى الصوت 0-100")
+@app_commands.describe(level="مستوى الصوت من 0 الى 100")
+async def volume_cmd(interaction: discord.Interaction,
+                     level: app_commands.Range[int, 0, 100]):
+    await _voice_slash(interaction,
+                       music_mod.VoiceRequest("volume", volume=level))
+
+
 @bot.tree.command(name="help", description="عرض أوامر Bloomy")
 async def help_command(interaction: discord.Interaction):
-    embed = discord.Embed(
-        title="🌸 أوامر Bloomy AI",
-        color=discord.Color.blurple(),
-        description=(
-            "**المحادثة والإعدادات**\n"
-            "`/chat` `/search` `/analyze` `/imagine` `/profile` `/clear` `/language` `/dialect` `/memory_mode` `/ping` `/model` `/models` `/stats`\n\n"
-            "**الشخصيات**\n"
-            "`/personalities` ` /personality`\n\n"
-            "**إدارة السيرفر**\n"
-            "`/setup` `/rename` `/server_instructions`\n\n"
-            "**بدون أوامر، بالكلام الطبيعي**\n"
-            "«سو صورة قطة في الفضاء» تولّد صورة، و«ابحث عن سعر الدولار اليوم» "
-            "أو «وش آخر أخبار اليوم؟» تبحث في الويب مع المصادر.\n"
-            "الأونر/Administrator يقدر يدير السيرفر بالكلام: «سو روم اسمه ألعاب»، "
-            "«حط سلو مود 10 ثواني»، «سو رول اسمه VIP لونه ذهبي» — "
-            "والحذف يطلب تأكيداً بأزرار.\n\n"
-            "استخدم `/personalities` لفتح لوحة الشخصيات التفاعلية."
-        ),
-    )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.response.send_message(
+        embed=bui.help_embed("chat"), view=HelpView(), ephemeral=True)
 
 
 @bot.tree.error
