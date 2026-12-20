@@ -15,13 +15,16 @@ from config import Config
 from core.memory import Memory
 from core.cloudflare import BloomyBrain, CF_MODEL_CATALOG, catalog_entry
 from core.intent import (
-    detect_intent, execute_auto_intent, format_search_prompt,
+    AutoResult, detect_intent, execute_auto_intent, format_search_prompt,
     guard_fake_attachment, parse_llm_intent,
 )
 from core.reactions import (
     ReactionGate, detect_reaction_request, pick_reaction,
 )
-from core.server_admin import execute_server_action, parse_server_action
+from core.server_admin import (
+    claims_server_execution, execute_server_action, guard_server_claim,
+    parse_server_action,
+)
 
 
 logging.basicConfig(
@@ -47,7 +50,7 @@ MEMORY_MODES = {
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
-BLOOMY_VERSION = "4.0.3"
+BLOOMY_VERSION = "4.0.4"
 reaction_gate = ReactionGate(
     chance=Config.REACTION_CHANCE,
     cooldown_seconds=Config.REACTION_COOLDOWN_SECONDS,
@@ -285,7 +288,21 @@ async def guard_ai_answer(answer, user_text, guild_id, user_id,
         )
         if result.generated:
             brain.stats["auto_images"] = brain.stats.get("auto_images", 0) + 1
-    return result
+        return result
+    # Hallucinated server execution («سويت لك كل شي» with nothing built):
+    # never send the lie; honest correction instead. Primary chat paths
+    # intercept earlier and offer the real builder confirmation.
+    correction = guard_server_claim(answer)
+    if correction:
+        logger.warning(
+            "Fake server-execution claim intercepted | user_text=%r",
+            str(user_text)[:120],
+        )
+        brain.stats["fake_server_claims_blocked"] = (
+            brain.stats.get("fake_server_claims_blocked", 0) + 1
+        )
+        return AutoResult("text", text=correction)
+    return None
 
 
 async def maybe_react(message, user_text, forced_emoji=None):
@@ -442,6 +459,8 @@ class ServerConfirmView(discord.ui.View):
         self.current_channel = current_channel
         self.original_text = original_text
         self.message = None
+        if action.kind == "build_server":
+            self.confirm.label = "✅ تنفيذ الكل"
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.requester.id:
@@ -483,6 +502,43 @@ class ServerConfirmView(discord.ui.View):
                 )
             except discord.HTTPException:
                 pass
+
+
+async def offer_real_server_builder(message, user_text):
+    """LLM claimed it built the server but nothing ran: correct the lie
+    and offer the REAL builder plan with confirmation buttons."""
+    guild_id = message.guild.id if message.guild else 0
+    correction = guard_server_claim("سويت لك كل شي")  # honest text
+    brain.stats["fake_server_claims_blocked"] = (
+        brain.stats.get("fake_server_claims_blocked", 0) + 1
+    )
+    logger.warning(
+        "Fake server-execution claim intercepted | user_text=%r",
+        str(user_text)[:120],
+    )
+    if not (message.guild and Config.SERVER_MANAGEMENT):
+        await send_channel_reply(message, correction)
+        save_exchange(guild_id, message.author.id, user_text, correction)
+        return
+    action = parse_server_action("اصنع كل شي")
+    result = await run_server_action(
+        action, message.guild, message.author,
+        current_channel=message.channel,
+    )
+    if result.status == "confirm_needed":
+        view = ServerConfirmView(
+            action, message.guild, message.author, message.channel, user_text,
+        )
+        sent = await message.reply(
+            correction + "\n\n" + result.message
+            + "\nاضغط ✅ تنفيذ الكل أو ❌ إلغاء (عندك 60 ثانية).",
+            view=view, mention_author=False,
+        )
+        view.message = sent
+    else:
+        text = correction + "\n\n" + result.message
+        await send_channel_reply(message, text)
+        save_exchange(guild_id, message.author.id, user_text, text)
 
 
 async def process_ai_message(message, user_message):
@@ -589,6 +645,11 @@ async def process_ai_message(message, user_message):
                     intent, user_message, guild_id, message.author.id
                 )
             if auto_result is not None:
+                if auto_result.kind == "text" and \
+                        claims_server_execution(auto_result.text):
+                    await offer_real_server_builder(message, user_message)
+                    await maybe_react(message, user_message, forced_emoji="⚠️")
+                    return
                 if auto_result.kind == "text":
                     guarded = await guard_ai_answer(
                         auto_result.text, user_message, guild_id,
@@ -643,6 +704,10 @@ async def process_ai_message(message, user_message):
                     images=images,
                     analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
                 )
+                if claims_server_execution(answer):
+                    await offer_real_server_builder(message, user_message)
+                    await maybe_react(message, user_message, forced_emoji="⚠️")
+                    return
                 guarded = await guard_ai_answer(
                     answer, user_message, guild_id, message.author.id,
                     user_attached_image=bool(images),
@@ -827,6 +892,43 @@ async def on_message(message):
         await process_ai_message(message, user_text)
 
 
+async def offer_builder_in_chat(interaction, user_text):
+    """Correct a hallucinated server build inside /chat + offer builder."""
+    guild_id = interaction.guild_id or 0
+    correction = guard_server_claim("سويت لك كل شي")
+    brain.stats["fake_server_claims_blocked"] = (
+        brain.stats.get("fake_server_claims_blocked", 0) + 1
+    )
+    logger.warning(
+        "Fake server-execution claim intercepted (/chat) | user_text=%r",
+        str(user_text)[:120],
+    )
+    if not (interaction.guild and Config.SERVER_MANAGEMENT):
+        await interaction.followup.send(correction)
+        save_exchange(guild_id, interaction.user.id, user_text, correction)
+        return
+    action = parse_server_action("اصنع كل شي")
+    result = await run_server_action(
+        action, interaction.guild, interaction.user,
+        current_channel=interaction.channel,
+    )
+    if result.status == "confirm_needed":
+        view = ServerConfirmView(
+            action, interaction.guild, interaction.user,
+            interaction.channel, user_text,
+        )
+        sent = await interaction.followup.send(
+            correction + "\n\n" + result.message
+            + "\nاضغط ✅ تنفيذ الكل أو ❌ إلغاء (عندك 60 ثانية).",
+            view=view, wait=True,
+        )
+        view.message = sent
+    else:
+        text = correction + "\n\n" + result.message
+        await interaction.followup.send(text)
+        save_exchange(guild_id, interaction.user.id, user_text, text)
+
+
 @bot.tree.command(name="chat", description="Talk with Bloomy AI")
 @app_commands.describe(message="اكتب رسالتك", image="ارفق صورة اختيارياً لتحليلها")
 async def chat(interaction: discord.Interaction, message: str, image: discord.Attachment = None):
@@ -898,6 +1000,10 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
                                           guild_id=guild_id, user_id=user_id)
         auto_result = await run_auto_intent(intent, message, guild_id, user_id)
         if auto_result is not None:
+            if auto_result.kind == "text" and \
+                    claims_server_execution(auto_result.text):
+                await offer_builder_in_chat(interaction, message)
+                return
             if auto_result.kind == "text":
                 guarded = await guard_ai_answer(
                     auto_result.text, message, guild_id, user_id,
@@ -932,6 +1038,9 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
         answer = await build_ai_response(
             guild_id, user_id, message, images=images, save_history=False
         )
+        if claims_server_execution(answer):
+            await offer_builder_in_chat(interaction, message)
+            return
         guarded = await guard_ai_answer(
             answer, message, guild_id, user_id,
             user_attached_image=bool(images),
