@@ -16,8 +16,9 @@ from core.memory import Memory
 from core.cloudflare import BloomyBrain, CF_MODEL_CATALOG, catalog_entry
 from core.intent import (
     detect_intent, execute_auto_intent, format_search_prompt,
-    parse_llm_intent,
+    guard_fake_attachment, parse_llm_intent,
 )
+from core.reactions import ReactionGate, pick_reaction
 from core.server_admin import execute_server_action, parse_server_action
 
 
@@ -44,6 +45,11 @@ MEMORY_MODES = {
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
+BLOOMY_VERSION = "4.0.1"
+reaction_gate = ReactionGate(
+    chance=Config.REACTION_CHANCE,
+    cooldown_seconds=Config.REACTION_COOLDOWN_SECONDS,
+)
 active_requests = set()
 channel_locks = {}
 channel_pending = {}
@@ -147,12 +153,14 @@ def chunk_text(text, limit=Config.DISCORD_MESSAGE_LIMIT):
 
 async def send_channel_reply(message, text, view=None):
     chunks = chunk_text(text)
+    sent = None
     for index, part in enumerate(chunks):
-        await message.reply(
+        sent = await message.reply(
             part,
             mention_author=False,
             view=view if index == len(chunks) - 1 else None,
         )
+    return sent
 
 
 async def build_ai_response(guild_id, user_id, user_message, save_history=True, images=None,
@@ -229,11 +237,80 @@ async def collect_image_attachments(message):
     return images
 
 
-def detect_message_intent(text, has_attachment=False):
-    return detect_intent(
+def recent_history(guild_id, user_id, limit=12):
+    personality = get_user_setting(
+        guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY
+    )
+    return memory.get_history(
+        guild_id, user_id, limit=limit, personality=personality
+    )
+
+
+def detect_message_intent(text, has_attachment=False, guild_id=0, user_id=0):
+    intent = detect_intent(
         text, has_attachment=has_attachment,
         auto_image=Config.AUTO_IMAGE, auto_search=Config.AUTO_SEARCH,
+        history=recent_history(guild_id, user_id) if user_id else None,
     )
+    logger.info(
+        "Intent | kind=%s reason=%s uncertain=%s auto_image=%s "
+        "auto_search=%s has_attachment=%s text=%r",
+        intent.kind, intent.reason, intent.uncertain,
+        Config.AUTO_IMAGE, Config.AUTO_SEARCH, has_attachment,
+        str(text)[:120],
+    )
+    return intent
+
+
+async def guard_ai_answer(answer, user_text, guild_id, user_id,
+                          user_attached_image=False):
+    """Intercept hallucinated attachments in outgoing AI text.
+
+    Returns an AutoResult (real image or honest text) or None if clean.
+    """
+    result = await guard_fake_attachment(
+        answer, generate_image=brain.generate_image, user_text=user_text,
+        history=recent_history(guild_id, user_id),
+        user_attached_image=user_attached_image,
+    )
+    if result is not None:
+        logger.warning(
+            "Fake attachment intercepted | generated=%s user_text=%r",
+            result.generated, str(user_text)[:120],
+        )
+        brain.stats["fake_attachments_blocked"] = (
+            brain.stats.get("fake_attachments_blocked", 0) + 1
+        )
+        if result.generated:
+            brain.stats["auto_images"] = brain.stats.get("auto_images", 0) + 1
+    return result
+
+
+async def maybe_react(message, user_text, forced_emoji=None):
+    """Sentiment/topic reaction on a message Bloomy engages with."""
+    if not Config.REACTIONS_ENABLED or message.author.bot:
+        return
+    emoji = forced_emoji or pick_reaction(user_text)
+    if not emoji:
+        return
+    if not forced_emoji and not reaction_gate.should_react(
+            message.author.id, emoji):
+        return
+    try:
+        await message.add_reaction(emoji)
+    except discord.HTTPException:
+        pass  # missing Add Reactions permission etc.: stay silent
+
+
+async def seed_feedback_reactions(sent_message):
+    """👍/👎 on Bloomy's own AI replies so users can rate them."""
+    if not Config.FEEDBACK_REACTIONS or sent_message is None:
+        return
+    for emoji in ("👍", "👎"):
+        try:
+            await sent_message.add_reaction(emoji)
+        except discord.HTTPException:
+            return
 
 
 def save_exchange(guild_id, user_id, user_text, assistant_text):
@@ -439,47 +516,56 @@ async def process_ai_message(message, user_message):
                     save_exchange(
                         guild_id, message.author.id, user_message, result.message
                     )
-                try:
-                    await message.add_reaction(
-                        "🛡️" if result.status == "ok" else "⚠️"
-                    )
-                except discord.HTTPException:
-                    pass
+                await maybe_react(
+                    message, user_message,
+                    forced_emoji="🛡️" if result.status == "ok" else "⚠️",
+                )
                 return
 
             # Natural requests first: «سو صورة...» generates via FLUX and
             # «ابحث عن...» / latest-news questions search the web, with no
             # slash command. Detection uses the raw message, not group context.
-            intent = detect_message_intent(user_message, has_attachment=bool(images))
+            intent = detect_message_intent(user_message, has_attachment=bool(images),
+                                          guild_id=guild_id, user_id=message.author.id)
             async with message.channel.typing():
                 auto_result = await run_auto_intent(
                     intent, user_message, guild_id, message.author.id
                 )
             if auto_result is not None:
+                if auto_result.kind == "text":
+                    guarded = await guard_ai_answer(
+                        auto_result.text, user_message, guild_id,
+                        message.author.id, user_attached_image=bool(images),
+                    )
+                    if guarded is not None:
+                        auto_result = guarded
                 if auto_result.kind == "image" and auto_result.image_bytes:
                     file = discord.File(
                         fp=io.BytesIO(auto_result.image_bytes),
                         filename="bloomy_image.png",
                     )
-                    await message.reply(
+                    sent = await message.reply(
                         auto_result.caption, file=file, mention_author=False
+                    )
+                    logger.info(
+                        "Image sent as attachment | bytes=%d prompt=%r",
+                        len(auto_result.image_bytes), intent.prompt[:120],
                     )
                     save_exchange(
                         guild_id, message.author.id, user_message,
-                        f"[تم توليد صورة: {intent.prompt}]",
+                        f"[تم توليد صورة: {intent.prompt or auto_result.caption}]",
                     )
                     reaction = "🎨"
+                    await seed_feedback_reactions(sent)
                 else:
-                    await send_channel_reply(message, auto_result.text)
+                    sent = await send_channel_reply(message, auto_result.text)
                     save_exchange(
                         guild_id, message.author.id, user_message,
                         auto_result.text,
                     )
                     reaction = "🔎" if auto_result.searched else "💬"
-                try:
-                    await message.add_reaction(reaction)
-                except discord.HTTPException:
-                    pass
+                    await seed_feedback_reactions(sent)
+                await maybe_react(message, user_message, forced_emoji=reaction)
                 return
 
             group_lines = []
@@ -496,10 +582,36 @@ async def process_ai_message(message, user_message):
                 prompt = "سياق المحادثة الجماعية الأخيرة (للفهم فقط):\n" + "\n".join(group_lines) + "\n\nالرسالة الحالية من " + message.author.display_name + ": " + prompt
             async with message.channel.typing():
                 answer = await build_ai_response(
-                    guild_id, message.author.id, prompt,
+                    guild_id, message.author.id, prompt, save_history=False,
                     images=images,
                     analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
                 )
+                guarded = await guard_ai_answer(
+                    answer, user_message, guild_id, message.author.id,
+                    user_attached_image=bool(images),
+                )
+            if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+                file = discord.File(
+                    fp=io.BytesIO(guarded.image_bytes),
+                    filename="bloomy_image.png",
+                )
+                sent = await message.reply(
+                    guarded.caption, file=file, mention_author=False
+                )
+                logger.info(
+                    "Guard image sent as attachment | bytes=%d",
+                    len(guarded.image_bytes),
+                )
+                save_exchange(
+                    guild_id, message.author.id, user_message,
+                    f"[تم توليد صورة: {guarded.caption}]",
+                )
+                await maybe_react(message, user_message, forced_emoji="🎨")
+                await seed_feedback_reactions(sent)
+                return
+            if guarded is not None:
+                answer = guarded.text
+            save_exchange(guild_id, message.author.id, user_message, answer)
             current_personality = get_user_setting(
                 guild_id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
             )
@@ -507,11 +619,9 @@ async def process_ai_message(message, user_message):
                 message.author.id, guild_id, user_message,
                 personality=current_personality,
             )
-            await send_channel_reply(message, answer, view=view)
-            try:
-                await message.add_reaction("💬")
-            except discord.HTTPException:
-                pass
+            sent = await send_channel_reply(message, answer, view=view)
+            await maybe_react(message, user_message)
+            await seed_feedback_reactions(sent)
     except Exception as error:
         logger.exception("Message processing failed (%s)", type(error).__name__)
         try:
@@ -563,6 +673,21 @@ class ResponseActions(discord.ui.View):
                 self.guild_id, self.owner_id, self.original_prompt,
                 save_history=False, personality_override=self.personality,
             )
+            guarded = await guard_ai_answer(
+                answer, self.original_prompt, self.guild_id, self.owner_id,
+            )
+            if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+                file = discord.File(
+                    fp=io.BytesIO(guarded.image_bytes),
+                    filename="bloomy_image.png",
+                )
+                await interaction.message.edit(
+                    content=guarded.caption, attachments=[file], view=self,
+                )
+                await interaction.followup.send("تم توليد رد جديد.", ephemeral=True)
+                return
+            if guarded is not None:
+                answer = guarded.text
             chunks = chunk_text(answer)
             await interaction.message.edit(content=chunks[0], view=self)
             for extra in chunks[1:]:
@@ -598,12 +723,31 @@ bot = BloomyBot(
 @bot.event
 async def on_ready():
     logger.info(
-        "%s online | user_id=%s | servers=%s | model=%s",
-        Config.BOT_NAME,
+        "%s online | version=%s | user_id=%s | servers=%s | model=%s | "
+        "auto_image=%s auto_search=%s server_mgmt=%s reactions=%s "
+        "feedback=%s image_model=%s",
+        Config.BOT_NAME, BLOOMY_VERSION,
         bot.user.id if bot.user else "unknown",
         len(bot.guilds),
         brain.get_model_name(),
+        Config.AUTO_IMAGE, Config.AUTO_SEARCH, Config.SERVER_MANAGEMENT,
+        Config.REACTIONS_ENABLED, Config.FEEDBACK_REACTIONS,
+        Config.CF_IMAGE_MODEL,
     )
+
+
+@bot.event
+async def on_reaction_add(reaction, user):
+    """Count 👍/👎 feedback on Bloomy's own messages (ignore seed/bots)."""
+    if user.bot or not bot.user:
+        return
+    if reaction.message.author.id != bot.user.id:
+        return
+    emoji = str(reaction.emoji)
+    if emoji == "👍":
+        brain.stats["feedback_positive"] = brain.stats.get("feedback_positive", 0) + 1
+    elif emoji == "👎":
+        brain.stats["feedback_negative"] = brain.stats.get("feedback_negative", 0) + 1
 
 
 @bot.event
@@ -674,27 +818,68 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
                 save_exchange(guild_id, user_id, message, result.message)
             return
         # Natural requests work inside /chat too: «سو صورة...» / «ابحث عن...»
-        intent = detect_message_intent(message, has_attachment=bool(images))
+        intent = detect_message_intent(message, has_attachment=bool(images),
+                                          guild_id=guild_id, user_id=user_id)
         auto_result = await run_auto_intent(intent, message, guild_id, user_id)
         if auto_result is not None:
+            if auto_result.kind == "text":
+                guarded = await guard_ai_answer(
+                    auto_result.text, message, guild_id, user_id,
+                    user_attached_image=bool(images),
+                )
+                if guarded is not None:
+                    auto_result = guarded
             if auto_result.kind == "image" and auto_result.image_bytes:
                 file = discord.File(
                     fp=io.BytesIO(auto_result.image_bytes),
                     filename="bloomy_image.png",
                 )
-                await interaction.followup.send(auto_result.caption, file=file)
+                sent = await interaction.followup.send(
+                    auto_result.caption, file=file, wait=True
+                )
+                logger.info(
+                    "Image sent as attachment (/chat) | bytes=%d prompt=%r",
+                    len(auto_result.image_bytes), intent.prompt[:120],
+                )
                 save_exchange(
                     guild_id, user_id, message,
-                    f"[تم توليد صورة: {intent.prompt}]",
+                    f"[تم توليد صورة: {intent.prompt or auto_result.caption}]",
                 )
+                await seed_feedback_reactions(sent)
             else:
+                sent = None
                 for part in chunk_text(auto_result.text):
-                    await interaction.followup.send(part)
+                    sent = await interaction.followup.send(part, wait=True)
                 save_exchange(guild_id, user_id, message, auto_result.text)
+                await seed_feedback_reactions(sent)
             return
-        answer = await build_ai_response(guild_id, user_id, message, images=images)
+        answer = await build_ai_response(
+            guild_id, user_id, message, images=images, save_history=False
+        )
+        guarded = await guard_ai_answer(
+            answer, message, guild_id, user_id,
+            user_attached_image=bool(images),
+        )
+        if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+            file = discord.File(
+                fp=io.BytesIO(guarded.image_bytes), filename="bloomy_image.png"
+            )
+            sent = await interaction.followup.send(
+                guarded.caption, file=file, wait=True
+            )
+            save_exchange(
+                guild_id, user_id, message,
+                f"[تم توليد صورة: {guarded.caption}]",
+            )
+            await seed_feedback_reactions(sent)
+            return
+        if guarded is not None:
+            answer = guarded.text
+        save_exchange(guild_id, user_id, message, answer)
+        sent = None
         for part in chunk_text(answer):
-            await interaction.followup.send(part)
+            sent = await interaction.followup.send(part, wait=True)
+        await seed_feedback_reactions(sent)
     except Exception as error:
         logger.exception("/chat failed: %s", error)
         await interaction.followup.send(friendly_ai_error(error))
@@ -731,8 +916,24 @@ async def search_web(interaction: discord.Interaction, query: str):
             interaction.guild_id or 0, interaction.user.id, prompt,
             save_history=False, web_search=False,
         )
+        guarded = await guard_ai_answer(
+            answer, query, interaction.guild_id or 0, interaction.user.id,
+        )
+        if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+            file = discord.File(
+                fp=io.BytesIO(guarded.image_bytes), filename="bloomy_image.png"
+            )
+            sent = await interaction.followup.send(
+                guarded.caption, file=file, wait=True
+            )
+            await seed_feedback_reactions(sent)
+            return
+        if guarded is not None:
+            answer = guarded.text
+        sent = None
         for part in chunk_text(answer):
-            await interaction.followup.send(part)
+            sent = await interaction.followup.send(part, wait=True)
+        await seed_feedback_reactions(sent)
     except asyncio.TimeoutError:
         await interaction.followup.send("تأخر محرك البحث. جرّب مرة ثانية بعد قليل.")
     except Exception as exc:
@@ -760,8 +961,25 @@ async def analyze(interaction: discord.Interaction, content: str, image: discord
         answer = await build_ai_response(interaction.guild_id or 0, interaction.user.id,
                                          "حلّل بدقة واذكر الملاحظات والاستنتاجات والقيود: " + content,
                                          save_history=False, images=images, analysis_mode=True)
+        guarded = await guard_ai_answer(
+            answer, content, interaction.guild_id or 0, interaction.user.id,
+            user_attached_image=bool(images),
+        )
+        if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
+            file = discord.File(
+                fp=io.BytesIO(guarded.image_bytes), filename="bloomy_image.png"
+            )
+            sent = await interaction.followup.send(
+                guarded.caption, file=file, wait=True
+            )
+            await seed_feedback_reactions(sent)
+            return
+        if guarded is not None:
+            answer = guarded.text
+        sent = None
         for part in chunk_text(answer):
-            await interaction.followup.send(part)
+            sent = await interaction.followup.send(part, wait=True)
+        await seed_feedback_reactions(sent)
     except Exception as exc:
         logger.warning("/analyze failed: %s", type(exc).__name__)
         await interaction.followup.send(friendly_ai_error(exc))
@@ -780,7 +998,13 @@ async def imagine(interaction: discord.Interaction, prompt: str):
     try:
         image_bytes = await brain.generate_image(prompt)
         file = discord.File(fp=io.BytesIO(image_bytes), filename="bloomy_image.png")
-        await interaction.followup.send(content=f"تم إنشاء الصورة بـ `{Config.CF_IMAGE_MODEL}`:", file=file)
+        sent = await interaction.followup.send(
+            content=f"تم إنشاء الصورة بـ `{Config.CF_IMAGE_MODEL}`:",
+            file=file, wait=True,
+        )
+        logger.info("Image sent as attachment (/imagine) | bytes=%d",
+                    len(image_bytes))
+        await seed_feedback_reactions(sent)
     except Exception as exc:
         logger.warning("/imagine failed: %s", type(exc).__name__)
         await interaction.followup.send(str(exc) if isinstance(exc, RuntimeError) else "تعذّر إنشاء الصورة حالياً.")
@@ -1355,6 +1579,11 @@ async def stats_command(interaction: discord.Interaction):
     embed.add_field(name="صور تلقائية (بدون أمر)", value=str(stats.get("auto_images", 0)))
     embed.add_field(name="بحث تلقائي (بدون أمر)", value=str(stats.get("auto_searches", 0)))
     embed.add_field(name="إجراءات إدارة سيرفر", value=str(stats.get("server_actions", 0)))
+    embed.add_field(name="مرفقات مزيفة مُنعت", value=str(stats.get("fake_attachments_blocked", 0)))
+    embed.add_field(
+        name="تقييم الردود 👍/👎",
+        value=f"{stats.get('feedback_positive', 0)} / {stats.get('feedback_negative', 0)}",
+    )
     embed.add_field(
         name="آخر نموذج رد",
         value=f"{stats['last_provider'] or '-'} / {stats['last_model'] or '-'}",
