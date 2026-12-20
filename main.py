@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import re
@@ -12,7 +13,12 @@ from discord.ext import commands
 
 from config import Config
 from core.memory import Memory
-from core.cloudflare import BloomyBrain
+from core.cloudflare import BloomyBrain, CF_MODEL_CATALOG, catalog_entry
+from core.intent import (
+    detect_intent, execute_auto_intent, format_search_prompt,
+    parse_llm_intent,
+)
+from core.server_admin import execute_server_action, parse_server_action
 
 
 logging.basicConfig(
@@ -41,6 +47,17 @@ DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
 active_requests = set()
 channel_locks = {}
 channel_pending = {}
+
+
+def cooldown_wait(user_id):
+    """Seconds this user must wait before another AI request (0 = go)."""
+    return brain.cooldown.check_and_record(user_id)
+
+
+def friendly_ai_error(error):
+    if isinstance(error, RuntimeError) and str(error).strip():
+        return str(error)
+    return "واجهت ضغطاً مؤقتاً وما قدرت أكمل طلبك. جرّب إرساله مرة ثانية بعد قليل."
 
 
 def guild_scope(guild_id):
@@ -168,6 +185,12 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True, 
     history_limit = MEMORY_MODES.get(mode, MEMORY_MODES["normal"])["limit"]
     history = memory.get_history(guild_id, user_id, limit=history_limit, personality=personality)
 
+    model_override = None
+    if guild_id:
+        saved_model = get_guild_setting(guild_id, "cf_text_model", "")
+        if saved_model and catalog_entry(saved_model):
+            model_override = saved_model
+
     response = await brain.generate(
         message=user_message,
         history=history,
@@ -179,6 +202,7 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True, 
         images=images,
         web_search=web_search,
         analysis_mode=analysis_mode,
+        model_override=model_override,
     )
 
     if save_history:
@@ -205,8 +229,151 @@ async def collect_image_attachments(message):
     return images
 
 
+def detect_message_intent(text, has_attachment=False):
+    return detect_intent(
+        text, has_attachment=has_attachment,
+        auto_image=Config.AUTO_IMAGE, auto_search=Config.AUTO_SEARCH,
+    )
+
+
+def save_exchange(guild_id, user_id, user_text, assistant_text):
+    personality = get_user_setting(
+        guild_id, user_id, "personality", Config.DEFAULT_PERSONALITY
+    )
+    memory.add_message(guild_id, user_id, "user", user_text, personality=personality)
+    memory.add_message(
+        guild_id, user_id, "assistant", assistant_text, personality=personality
+    )
+
+
+async def run_auto_intent(intent, original_text, guild_id, user_id):
+    """Execute a natural image/search request; None means normal chat."""
+    if intent.uncertain and Config.AUTO_INTENT_LLM:
+        try:
+            raw = await brain.classify_intent(original_text)
+            intent = parse_llm_intent(raw, original_text)
+        except Exception:
+            logger.warning("LLM intent classification failed; normal chat")
+            return None
+    if not intent.actionable:
+        return None
+    logger.info("Auto intent: kind=%s reason=%s", intent.kind, intent.reason)
+
+    async def build_answer(prompt, save_history=False):
+        # History is saved by the caller with the user's original words,
+        # not the synthetic search/fallback prompt.
+        return await build_ai_response(
+            guild_id, user_id, prompt, save_history=False
+        )
+
+    result = await execute_auto_intent(
+        intent, original_text,
+        generate_image=brain.generate_image,
+        fetch_web_results=_fetch_web_results,
+        build_answer=build_answer,
+    )
+    if result.generated:
+        brain.stats["auto_images"] = brain.stats.get("auto_images", 0) + 1
+    if result.searched:
+        brain.stats["auto_searches"] = brain.stats.get("auto_searches", 0) + 1
+    return result
+
+
+
+async def audit_server_action(guild, requester, action, result):
+    logger.info(
+        "Server management | guild=%s requester=%s kind=%s status=%s",
+        getattr(guild, "id", None), getattr(requester, "id", None),
+        action.kind, result.status,
+    )
+    if guild is None:
+        return
+    raw_channel = get_guild_setting(guild.id, "audit_channel", "")
+    if raw_channel and str(raw_channel).isdigit():
+        channel = guild.get_channel(int(raw_channel))
+        if channel is not None:
+            try:
+                await channel.send(
+                    f"🛡️ {requester.mention} طلب إدارة سيرفر "
+                    f"({action.kind}): {result.message}"[:1900]
+                )
+            except discord.HTTPException:
+                logger.warning("Could not write server audit log")
+
+
+async def run_server_action(action, guild, requester, current_channel=None,
+                            confirmed=False):
+    result = await execute_server_action(
+        action, guild, requester,
+        guild.me if guild else None,
+        current_channel=current_channel, confirmed=confirmed,
+    )
+    if result.status == "ok":
+        brain.stats["server_actions"] = brain.stats.get("server_actions", 0) + 1
+    await audit_server_action(guild, requester, action, result)
+    return result
+
+
+class ServerConfirmView(discord.ui.View):
+    """Confirmation buttons for destructive server actions.
+
+    Only the original requester can click; times out after 60 seconds.
+    """
+
+    def __init__(self, action, guild, requester, current_channel, original_text):
+        super().__init__(timeout=60)
+        self.action = action
+        self.guild = guild
+        self.requester = requester
+        self.current_channel = current_channel
+        self.original_text = original_text
+        self.message = None
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.requester.id:
+            await interaction.response.send_message(
+                "التأكيد لصاحب الطلب فقط.", ephemeral=True
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="✅ تنفيذ", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        await interaction.response.defer()
+        result = await run_server_action(
+            self.action, self.guild, self.requester,
+            current_channel=self.current_channel, confirmed=True,
+        )
+        save_exchange(
+            self.guild.id, self.requester.id, self.original_text, result.message
+        )
+        await interaction.edit_original_response(content=result.message, view=None)
+        self.stop()
+
+    @discord.ui.button(label="❌ إلغاء", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, button):
+        save_exchange(
+            self.guild.id, self.requester.id, self.original_text,
+            "تم إلغاء إجراء إدارة السيرفر.",
+        )
+        await interaction.response.edit_message(
+            content="❌ تم الإلغاء، ما نفّذت شي.", view=None
+        )
+        self.stop()
+
+    async def on_timeout(self):
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    content="⌛ انتهت مهلة التأكيد، ما نفّذت شي.", view=None
+                )
+            except discord.HTTPException:
+                pass
+
+
 async def process_ai_message(message, user_message):
-    key = (message.guild.id, message.author.id)
+    guild_id = message.guild.id if message.guild else 0
+    key = (guild_id, message.author.id)
     channel_id = message.channel.id
     if key in active_requests:
         await message.reply("طلبك السابق لا يزال قيد المعالجة، انتظر دوره.", mention_author=False)
@@ -218,14 +385,23 @@ async def process_ai_message(message, user_message):
             mention_author=False,
         )
         return
+    wait = cooldown_wait(message.author.id)
+    if wait > 0:
+        await message.reply(
+            f"هدّي شوي 😄 انتظر {wait:.0f} ثواني قبل الطلب الجاي.",
+            mention_author=False,
+        )
+        return
 
     channel_pending[channel_id] = pending + 1
     active_requests.add(key)
     loading = None
-    started = time.monotonic()
     lock = channel_locks.setdefault(message.channel.id, asyncio.Lock())
     try:
-        emoji = discord.utils.get(message.guild.emojis, name="loading")
+        emoji = (
+            discord.utils.get(message.guild.emojis, name="loading")
+            if message.guild else None
+        )
         loading = emoji or "⏳"
         try:
             await message.add_reaction(loading)
@@ -235,33 +411,100 @@ async def process_ai_message(message, user_message):
         images = await collect_image_attachments(message)
         # Serialize generation per channel so bursts of group chat become an orderly queue.
         async with lock:
+            # Server management («سو روم اسمه ألعاب») — owner/Administrator
+            # only, confirmation for destructive actions.
+            server_action = (
+                parse_server_action(user_message)
+                if Config.SERVER_MANAGEMENT else None
+            )
+            if server_action is not None:
+                async with message.channel.typing():
+                    result = await run_server_action(
+                        server_action, message.guild, message.author,
+                        current_channel=message.channel,
+                    )
+                if result.status == "confirm_needed":
+                    view = ServerConfirmView(
+                        server_action, message.guild, message.author,
+                        message.channel, user_message,
+                    )
+                    sent = await message.reply(
+                        result.message + "\nاضغط ✅ تنفيذ أو ❌ إلغاء "
+                        "(عندك 60 ثانية).",
+                        view=view, mention_author=False,
+                    )
+                    view.message = sent
+                else:
+                    await send_channel_reply(message, result.message)
+                    save_exchange(
+                        guild_id, message.author.id, user_message, result.message
+                    )
+                try:
+                    await message.add_reaction(
+                        "🛡️" if result.status == "ok" else "⚠️"
+                    )
+                except discord.HTTPException:
+                    pass
+                return
+
+            # Natural requests first: «سو صورة...» generates via FLUX and
+            # «ابحث عن...» / latest-news questions search the web, with no
+            # slash command. Detection uses the raw message, not group context.
+            intent = detect_message_intent(user_message, has_attachment=bool(images))
+            async with message.channel.typing():
+                auto_result = await run_auto_intent(
+                    intent, user_message, guild_id, message.author.id
+                )
+            if auto_result is not None:
+                if auto_result.kind == "image" and auto_result.image_bytes:
+                    file = discord.File(
+                        fp=io.BytesIO(auto_result.image_bytes),
+                        filename="bloomy_image.png",
+                    )
+                    await message.reply(
+                        auto_result.caption, file=file, mention_author=False
+                    )
+                    save_exchange(
+                        guild_id, message.author.id, user_message,
+                        f"[تم توليد صورة: {intent.prompt}]",
+                    )
+                    reaction = "🎨"
+                else:
+                    await send_channel_reply(message, auto_result.text)
+                    save_exchange(
+                        guild_id, message.author.id, user_message,
+                        auto_result.text,
+                    )
+                    reaction = "🔎" if auto_result.searched else "💬"
+                try:
+                    await message.add_reaction(reaction)
+                except discord.HTTPException:
+                    pass
+                return
+
             group_lines = []
-            active_speakers = set()
-            async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
-                if not prior.author.bot and (prior.content.strip() or prior.attachments):
-                    body = prior.content[:500] or "[مرفق صورة]"
-                    group_lines.append(f"{prior.author.display_name}: {body}")
-                    active_speakers.add(prior.author.id)
-            active_speakers.add(message.author.id)
-            group_lines.reverse()
-            is_group = len(active_speakers) >= 2
+            if message.guild:
+                active_speakers = set()
+                async for prior in message.channel.history(limit=Config.GROUP_CONTEXT_MESSAGES + 1, before=message):
+                    if not prior.author.bot and (prior.content.strip() or prior.attachments):
+                        body = prior.content[:500] or "[مرفق صورة]"
+                        group_lines.append(f"{prior.author.display_name}: {body}")
+                        active_speakers.add(prior.author.id)
+                group_lines.reverse()
             prompt = user_message or ("حلّل الصورة المرفقة ووصف محتواها." if images else "مرحباً!")
             if group_lines:
                 prompt = "سياق المحادثة الجماعية الأخيرة (للفهم فقط):\n" + "\n".join(group_lines) + "\n\nالرسالة الحالية من " + message.author.display_name + ": " + prompt
-            # Hugging Face adapter in this release is text-chat only.
-            # Keep automatic chat requests away from the unsupported web-search path.
-            use_search = False
             async with message.channel.typing():
                 answer = await build_ai_response(
-                    message.guild.id, message.author.id, prompt,
-                    images=images, web_search=use_search,
+                    guild_id, message.author.id, prompt,
+                    images=images,
                     analysis_mode=any(x in prompt.lower() for x in ("حلل", "حلّل", "analyze", "analysis")),
                 )
             current_personality = get_user_setting(
-                message.guild.id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
+                guild_id, message.author.id, "personality", Config.DEFAULT_PERSONALITY
             )
             view = ResponseActions(
-                message.author.id, message.guild.id, user_message,
+                message.author.id, guild_id, user_message,
                 personality=current_personality,
             )
             await send_channel_reply(message, answer, view=view)
@@ -272,7 +515,7 @@ async def process_ai_message(message, user_message):
     except Exception as error:
         logger.exception("Message processing failed (%s)", type(error).__name__)
         try:
-            await message.reply("واجهت ضغطاً مؤقتاً وما قدرت أكمل طلبك. طلبك ما ضاع، جرّب إرساله مرة ثانية بعد قليل.", mention_author=False)
+            await message.reply(friendly_ai_error(error), mention_author=False)
         except discord.HTTPException:
             pass
     finally:
@@ -287,7 +530,10 @@ async def process_ai_message(message, user_message):
             channel_pending[channel_id] = remaining
         else:
             channel_pending.pop(channel_id, None)
-
+            # Don't leak a lock per channel forever.
+            lock = channel_locks.get(channel_id)
+            if lock is not None and not lock.locked():
+                channel_locks.pop(channel_id, None)
 
 class ResponseActions(discord.ui.View):
     def __init__(self, owner_id, guild_id, original_prompt, personality):
@@ -305,16 +551,25 @@ class ResponseActions(discord.ui.View):
 
     @discord.ui.button(label="إعادة توليد الرد", style=discord.ButtonStyle.primary, emoji="🔄")
     async def regenerate(self, interaction, button):
+        wait = cooldown_wait(interaction.user.id)
+        if wait > 0:
+            await interaction.response.send_message(
+                f"انتظر {wait:.0f} ثواني قبل إعادة التوليد.", ephemeral=True
+            )
+            return
         await interaction.response.defer(thinking=True)
         try:
             answer = await build_ai_response(
                 self.guild_id, self.owner_id, self.original_prompt,
                 save_history=False, personality_override=self.personality,
             )
-            await interaction.message.edit(content=answer[:Config.DISCORD_MESSAGE_LIMIT], view=self)
+            chunks = chunk_text(answer)
+            await interaction.message.edit(content=chunks[0], view=self)
+            for extra in chunks[1:]:
+                await interaction.followup.send(extra)
             await interaction.followup.send("تم توليد رد جديد.", ephemeral=True)
-        except Exception:
-            await interaction.followup.send("تعذر إعادة التوليد حالياً.", ephemeral=True)
+        except Exception as error:
+            await interaction.followup.send(friendly_ai_error(error), ephemeral=True)
 
     @discord.ui.button(label="شخصياتي", style=discord.ButtonStyle.secondary, emoji="🎭")
     async def edit_personality(self, interaction, button):
@@ -347,23 +602,24 @@ async def on_ready():
         Config.BOT_NAME,
         bot.user.id if bot.user else "unknown",
         len(bot.guilds),
-        Config.CF_MODEL,
+        brain.get_model_name(),
     )
 
 
 @bot.event
 async def on_message(message):
-    if message.author.bot or not message.guild or not bot.user:
+    if message.author.bot or not bot.user:
         return
 
-    mentioned = bot.user in message.mentions
-    channel_id = memory.get_bot_channel(message.guild.id)
-    auto_reply = str(
-        get_guild_setting(message.guild.id, "auto_reply", "true")
-    ).lower() == "true"
-
-    if not (mentioned or (channel_id == message.channel.id and auto_reply)):
-        return
+    if message.guild:
+        mentioned = bot.user in message.mentions
+        channel_id = memory.get_bot_channel(message.guild.id)
+        auto_reply = str(
+            get_guild_setting(message.guild.id, "auto_reply", "true")
+        ).lower() == "true"
+        if not (mentioned or (channel_id == message.channel.id and auto_reply)):
+            return
+    # DMs always get a reply, including natural image/search requests.
 
     user_text = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
     if user_text or message.attachments:
@@ -382,20 +638,66 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
             "طلبك السابق لا يزال قيد المعالجة.", ephemeral=True
         )
         return
+    wait = cooldown_wait(user_id)
+    if wait > 0:
+        await interaction.followup.send(
+            f"انتظر {wait:.0f} ثواني قبل الطلب الجاي.", ephemeral=True
+        )
+        return
     active_requests.add(key)
     try:
-        started = time.monotonic()
         images = []
         if image and (image.content_type or "").startswith("image/") and image.size <= Config.MAX_IMAGE_BYTES:
             images.append((await image.read(), image.content_type))
+        # Server management works inside /chat too (owner/Administrator).
+        server_action = (
+            parse_server_action(message) if Config.SERVER_MANAGEMENT else None
+        )
+        if server_action is not None:
+            result = await run_server_action(
+                server_action, interaction.guild, interaction.user,
+                current_channel=interaction.channel,
+            )
+            if result.status == "confirm_needed":
+                view = ServerConfirmView(
+                    server_action, interaction.guild, interaction.user,
+                    interaction.channel, message,
+                )
+                sent = await interaction.followup.send(
+                    result.message + "\nاضغط ✅ تنفيذ أو ❌ إلغاء "
+                    "(عندك 60 ثانية).",
+                    view=view, wait=True,
+                )
+                view.message = sent
+            else:
+                await interaction.followup.send(result.message)
+                save_exchange(guild_id, user_id, message, result.message)
+            return
+        # Natural requests work inside /chat too: «سو صورة...» / «ابحث عن...»
+        intent = detect_message_intent(message, has_attachment=bool(images))
+        auto_result = await run_auto_intent(intent, message, guild_id, user_id)
+        if auto_result is not None:
+            if auto_result.kind == "image" and auto_result.image_bytes:
+                file = discord.File(
+                    fp=io.BytesIO(auto_result.image_bytes),
+                    filename="bloomy_image.png",
+                )
+                await interaction.followup.send(auto_result.caption, file=file)
+                save_exchange(
+                    guild_id, user_id, message,
+                    f"[تم توليد صورة: {intent.prompt}]",
+                )
+            else:
+                for part in chunk_text(auto_result.text):
+                    await interaction.followup.send(part)
+                save_exchange(guild_id, user_id, message, auto_result.text)
+            return
         answer = await build_ai_response(guild_id, user_id, message, images=images)
         for part in chunk_text(answer):
             await interaction.followup.send(part)
     except Exception as error:
         logger.exception("/chat failed: %s", error)
-        await interaction.followup.send(
-            "تعذر الاتصال بخدمة الذكاء الاصطناعي حالياً."
-        )
+        await interaction.followup.send(friendly_ai_error(error))
     finally:
         active_requests.discard(key)
 
@@ -412,25 +714,19 @@ async def _fetch_web_results(query: str):
 @bot.tree.command(name="search", description="ابحث في الويب وأجب بمعلومات حديثة")
 @app_commands.describe(query="موضوع البحث")
 async def search_web(interaction: discord.Interaction, query: str):
+    wait = cooldown_wait(interaction.user.id)
+    if wait > 0:
+        await interaction.response.send_message(
+            f"انتظر {wait:.0f} ثواني قبل البحث الجاي.", ephemeral=True
+        )
+        return
     await interaction.response.defer(thinking=True)
     try:
         results = await _fetch_web_results(query)
         if not results:
             await interaction.followup.send("ما لقيت نتائج مناسبة. جرّب صياغة بحث مختلفة.")
             return
-        formatted = []
-        for i, item in enumerate(results, 1):
-            title = str(item.get("title", "بدون عنوان"))[:240]
-            body = str(item.get("body", ""))[:900]
-            url = str(item.get("href", ""))[:500]
-            formatted.append(f"[{i}] {title}\n{body}\nالمصدر: {url}")
-        source_text = "\n\n".join(formatted)
-        prompt = (
-            "أجب عن سؤال المستخدم اعتماداً على نتائج البحث التالية فقط قدر الإمكان. "
-            "اكتب بلغة المستخدم، لخّص المعلومات بوضوح، لا تخترع حقائق، "
-            "وضع روابط المصادر كما هي في نهاية الإجابة. إذا كانت النتائج غير كافية فقل ذلك.\n\n"
-            f"سؤال البحث: {query}\n\nنتائج الويب:\n{source_text}"
-        )
+        prompt = format_search_prompt(query, results)
         answer = await build_ai_response(
             interaction.guild_id or 0, interaction.user.id, prompt,
             save_history=False, web_search=False,
@@ -447,6 +743,12 @@ async def search_web(interaction: discord.Interaction, query: str):
 @bot.tree.command(name="analyze", description="تحليل نص أو صورة أو ملف صورة")
 @app_commands.describe(content="النص أو السؤال المطلوب تحليله", image="صورة اختيارية للتحليل")
 async def analyze(interaction: discord.Interaction, content: str, image: discord.Attachment = None):
+    wait = cooldown_wait(interaction.user.id)
+    if wait > 0:
+        await interaction.response.send_message(
+            f"انتظر {wait:.0f} ثواني قبل التحليل الجاي.", ephemeral=True
+        )
+        return
     await interaction.response.defer(thinking=True)
     try:
         images = []
@@ -462,17 +764,23 @@ async def analyze(interaction: discord.Interaction, content: str, image: discord
             await interaction.followup.send(part)
     except Exception as exc:
         logger.warning("/analyze failed: %s", type(exc).__name__)
-        await interaction.followup.send("تعذّر إكمال التحليل حالياً. حاول مرة ثانية بعد قليل.")
+        await interaction.followup.send(friendly_ai_error(exc))
 
 
 @bot.tree.command(name="imagine", description="إنشاء صورة من وصف نصي")
 @app_commands.describe(prompt="صف الصورة التي تريد إنشاءها")
 async def imagine(interaction: discord.Interaction, prompt: str):
+    wait = cooldown_wait(interaction.user.id)
+    if wait > 0:
+        await interaction.response.send_message(
+            f"انتظر {wait:.0f} ثواني قبل توليد صورة ثانية.", ephemeral=True
+        )
+        return
     await interaction.response.defer(thinking=True)
     try:
         image_bytes = await brain.generate_image(prompt)
-        file = discord.File(fp=__import__("io").BytesIO(image_bytes), filename="bloomy_image.png")
-        await interaction.followup.send(content="تم إنشاء الصورة:", file=file)
+        file = discord.File(fp=io.BytesIO(image_bytes), filename="bloomy_image.png")
+        await interaction.followup.send(content=f"تم إنشاء الصورة بـ `{Config.CF_IMAGE_MODEL}`:", file=file)
     except Exception as exc:
         logger.warning("/imagine failed: %s", type(exc).__name__)
         await interaction.followup.send(str(exc) if isinstance(exc, RuntimeError) else "تعذّر إنشاء الصورة حالياً.")
@@ -923,9 +1231,139 @@ async def profile(interaction: discord.Interaction):
 
 @bot.tree.command(name="ping", description="فحص استجابة Bloomy")
 async def ping(interaction: discord.Interaction):
+    stats = brain.get_stats()
+    last = stats["last_latency"]
+    last_text = f" | آخر رد AI: `{last:.1f}s`" if last is not None else ""
     await interaction.response.send_message(
-        f"Bloomy متصل. زمن استجابة Discord: `{round(bot.latency * 1000)}ms`"
+        f"Bloomy متصل. زمن استجابة Discord: `{round(bot.latency * 1000)}ms`{last_text}"
     )
+
+
+@bot.tree.command(name="model", description="عرض النموذج والمزوّد الحاليين")
+async def model_command(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="🧠 نموذج Bloomy AI الحالي",
+        description=brain.describe_route(),
+        color=discord.Color.blurple(),
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+
+class ModelSelectView(discord.ui.View):
+    """Admin-only runtime switch of the guild's Cloudflare text model."""
+
+    def __init__(self, guild_id, current_model):
+        super().__init__(timeout=180)
+        self.guild_id = guild_id
+        options = []
+        for entry in CF_MODEL_CATALOG:
+            label = entry["id"].split("/")[-1][:90]
+            if entry["paid"]:
+                label += " 💳"
+            options.append(discord.SelectOption(
+                label=label,
+                value=entry["id"],
+                description=entry["desc"][:100],
+                default=(entry["id"] == current_model),
+            ))
+        select = discord.ui.Select(
+            placeholder="اختر نموذج النص لهذا السيرفر (إدارة فقط)",
+            options=options[:25],
+        )
+        select.callback = self.select_callback
+        self.add_item(select)
+        reset = discord.ui.Button(
+            label="رجوع لافتراضي .env", style=discord.ButtonStyle.secondary, row=1
+        )
+        reset.callback = self.reset_callback
+        self.add_item(reset)
+
+    async def select_callback(self, interaction):
+        if not await require_admin(interaction):
+            return
+        selected = interaction.data["values"][0]
+        entry = catalog_entry(selected)
+        if entry is None:
+            await interaction.response.send_message(
+                "نموذج غير معروف.", ephemeral=True
+            )
+            return
+        set_guild_setting(self.guild_id, "cf_text_model", selected)
+        warning = (
+            "\n⚠️ هذا النموذج يحتاج خطة Workers Paid؛ إذا حسابك مجاني "
+            "بيرجع البوت تلقائياً للاحتياطي المجاني."
+            if entry["paid"] else ""
+        )
+        await interaction.response.send_message(
+            f"تم تبديل نموذج النص في هذا السيرفر إلى `{selected}`.{warning}",
+            ephemeral=True,
+        )
+
+    async def reset_callback(self, interaction):
+        if not await require_admin(interaction):
+            return
+        set_guild_setting(self.guild_id, "cf_text_model", "")
+        await interaction.response.send_message(
+            f"رجعنا لافتراضي .env: `{Config.CF_MODEL}`.", ephemeral=True
+        )
+
+
+@bot.tree.command(name="models", description="نماذج Cloudflare المتاحة وتبديل نموذج السيرفر")
+async def models_command(interaction: discord.Interaction):
+    guild_id = interaction.guild_id or 0
+    current = ""
+    if guild_id:
+        current = get_guild_setting(guild_id, "cf_text_model", "") or ""
+    active = current if catalog_entry(current) else Config.CF_MODEL
+    free_lines, paid_lines = [], []
+    for entry in CF_MODEL_CATALOG:
+        mark = "✅ " if entry["id"] == active else "• "
+        vision = " 👁️" if entry["vision"] else ""
+        line = f"{mark}`{entry['id']}`{vision}\n{entry['desc']}"
+        (paid_lines if entry["paid"] else free_lines).append(line)
+    embed = discord.Embed(
+        title="☁️ نماذج Cloudflare Workers AI",
+        description=(
+            f"النموذج الحالي لهذا السيرفر: `{active}`\n"
+            f"نموذج الصور: `{Config.CF_VISION_MODEL}` 👁️\n"
+            f"توليد الصور (/imagine): `{Config.CF_IMAGE_MODEL}`\n\n"
+            "**ضمن الحد المجاني (10,000 Neurons يومياً):**\n"
+            + "\n".join(free_lines)
+            + "\n\n**💳 Workers Paid فقط:**\n"
+            + "\n".join(paid_lines)
+        )[:4000],
+        color=discord.Color.blurple(),
+    )
+    view = ModelSelectView(guild_id, active) if guild_id else None
+    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="stats", description="إحصائيات تشغيل Bloomy")
+async def stats_command(interaction: discord.Interaction):
+    stats = brain.get_stats()
+    uptime = int(stats["uptime_seconds"])
+    hours, rem = divmod(uptime, 3600)
+    minutes, seconds = divmod(rem, 60)
+    last = stats["last_latency"]
+    embed = discord.Embed(title="📊 إحصائيات Bloomy AI", color=discord.Color.blurple())
+    embed.add_field(name="مدة التشغيل", value=f"{hours}س {minutes}د {seconds}ث")
+    embed.add_field(name="طلبات AI", value=str(stats["requests"]))
+    embed.add_field(name="نجحت / فشلت", value=f"{stats['successes']} / {stats['failures']}")
+    embed.add_field(name="مرات الاحتياطي (fallback)", value=str(stats["fallbacks"]))
+    embed.add_field(name="صور مولّدة", value=str(stats.get("images", 0)))
+    embed.add_field(name="صور تلقائية (بدون أمر)", value=str(stats.get("auto_images", 0)))
+    embed.add_field(name="بحث تلقائي (بدون أمر)", value=str(stats.get("auto_searches", 0)))
+    embed.add_field(name="إجراءات إدارة سيرفر", value=str(stats.get("server_actions", 0)))
+    embed.add_field(
+        name="آخر نموذج رد",
+        value=f"{stats['last_provider'] or '-'} / {stats['last_model'] or '-'}",
+    )
+    embed.add_field(
+        name="زمن آخر رد",
+        value=f"{last:.1f} ثانية" if last is not None else "-",
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.command(name="help", description="عرض أوامر Bloomy")
@@ -935,11 +1373,17 @@ async def help_command(interaction: discord.Interaction):
         color=discord.Color.blurple(),
         description=(
             "**المحادثة والإعدادات**\n"
-            "`/chat` `/search` `/analyze` `/imagine` `/profile` `/clear` `/language` `/dialect` `/memory_mode` `/ping`\n\n"
+            "`/chat` `/search` `/analyze` `/imagine` `/profile` `/clear` `/language` `/dialect` `/memory_mode` `/ping` `/model` `/models` `/stats`\n\n"
             "**الشخصيات**\n"
             "`/personalities` ` /personality`\n\n"
             "**إدارة السيرفر**\n"
             "`/setup` `/rename` `/server_instructions`\n\n"
+            "**بدون أوامر، بالكلام الطبيعي**\n"
+            "«سو صورة قطة في الفضاء» تولّد صورة، و«ابحث عن سعر الدولار اليوم» "
+            "أو «وش آخر أخبار اليوم؟» تبحث في الويب مع المصادر.\n"
+            "الأونر/Administrator يقدر يدير السيرفر بالكلام: «سو روم اسمه ألعاب»، "
+            "«حط سلو مود 10 ثواني»، «سو رول اسمه VIP لونه ذهبي» — "
+            "والحذف يطلب تأكيداً بأزرار.\n\n"
             "استخدم `/personalities` لفتح لوحة الشخصيات التفاعلية."
         ),
     )
