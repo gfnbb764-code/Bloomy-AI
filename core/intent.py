@@ -97,6 +97,20 @@ _IMAGE_VERBS = (
     "give|show|send"
 )
 _STRONG_IMAGE_VERBS = "ارسم|صمم|draw|paint|design|render"
+# Verbs that imply an image even without an image noun in a polite phrase
+# («تقدر ترسم تنين؟»). Generic creation verbs (تصنع/تسوي/create/make) do
+# NOT: «تقدر تصنع لي رومات؟» is server management, not FLUX.
+_IMPLICIT_IMAGE_VERBS = {
+    "ترسم", "تصمم", "تولد", "draw", "design", "paint", "render", "generate",
+}
+# Server-management objects. Without an explicit image noun these always
+# win over image intent («سو لي روم», «اصنع رول», «صمم لي سيرفر»).
+_SERVER_OBJECTS = re.compile(
+    r"\b(روم|رومات|قناه|قنوات|كاتقوري|كاتقوريات|كاتيجوري|قسم|اقسام|"
+    r"رول|رولات|رتبه|رتب|سيرفر|سيرفرات|صلاحيه|صلاحيات|"
+    r"channels?|rooms?|categor(?:y|ies)|roles?|servers?|permissions?)\b"
+)
+_EXPLICIT_IMAGE_NOUN = re.compile(rf"\b(?:ال)?({_IMAGE_NOUNS})\b")
 # «عطيني صورة قطة» / "give me a picture of a cat" / «ابي احلى صورة قطة»
 _IMAGE_WITH_NOUN = re.compile(
     rf"\b({_IMAGE_VERBS})\b\s*(?:لي|me)?\s*"
@@ -107,7 +121,7 @@ _IMAGE_WITH_NOUN = re.compile(
 _IMAGE_REQUEST_PHRASE = re.compile(
     r"\b(?:ابغاك|ابيك|ممكن|تقدر|تقدرين|لو سمحت|تكفى|"
     r"can you|could you|please)\b[^.!؟?]{0,30}?"
-    rf"\b(?:تسوي|تسوي لي|ترسم|تولد|تصنع|تصمم|تعطيني|تعطني|"
+    rf"\b(تسوي|ترسم|تولد|تصنع|تصمم|تعطيني|تعطني|"
     rf"draw|generate|create|make|design|paint|render|give|show|send)\b"
     rf"\s*(?:لي|me)?\s*(?:an?\s+|the\s+)?(?:ال)?({_IMAGE_NOUNS})?\b"
     rf"\s*(?:ل|عن|فيها|of|for|about|:|-)?\s*(.+)"
@@ -194,6 +208,11 @@ def _subject_from_history(history):
 
 
 def _detect_image(text, has_attachment, history=None):
+    # Server objects beat image intent unless an image noun is explicit:
+    # «تقدر تصنع لي رومات يا كلب؟» / «صمم لي سيرفر» are never FLUX prompts,
+    # while «اصنع صورة روم» still is.
+    if _SERVER_OBJECTS.search(text) and not _EXPLICIT_IMAGE_NOUN.search(text):
+        return None
     # Follow-up: «عطيني اياها كملف» after an image request/offer.
     if _FILE_FOLLOWUP.search(text):
         subject = _subject_from_history(history)
@@ -208,8 +227,12 @@ def _detect_image(text, has_attachment, history=None):
                              has_attachment, "request verb + image noun")
     match = _IMAGE_REQUEST_PHRASE.search(text)
     if match:
-        noun = match.group(1) or "صوره"
-        return _image_intent(noun, match.group(2), text,
+        verb, noun, rest = match.group(1), match.group(2), match.group(3)
+        if not noun and verb not in _IMPLICIT_IMAGE_VERBS:
+            # «تقدر تصنع لي كرسي/رومات؟» — a generic creation verb with no
+            # image noun is not an image request, whatever the object is.
+            return None
+        return _image_intent(noun or "صوره", rest, text,
                              has_attachment, "polite request phrase")
     match = _IMAGE_BARE.search(text)
     if match:
@@ -319,6 +342,10 @@ def parse_llm_intent(raw, original_text):
         return Intent(reason="llm classifier unparsable")
     kind = str(data.get("kind", "chat")).strip().lower()
     if kind == "image":
+        original = normalize(original_text)
+        if _SERVER_OBJECTS.search(original) \
+                and not _EXPLICIT_IMAGE_NOUN.search(original):
+            return Intent(reason="llm classifier overruled: server object")
         prompt = _clean_prompt(data.get("prompt") or "")
         if _is_vague(prompt):
             return Intent("image_clarify", reason="llm classifier")
