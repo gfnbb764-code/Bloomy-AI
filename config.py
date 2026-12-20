@@ -119,6 +119,32 @@ class Config:
     MAX_OUTPUT_TOKENS = _env_int("MAX_OUTPUT_TOKENS", 400)
     TEMPERATURE = _env_float("TEMPERATURE", 0.8)
 
+
+    # --- 5.0 features ---------------------------------------------------
+    CHECKIN_ENABLED = _env_bool("CHECKIN_ENABLED", True)
+    CHECKIN_MIN_HOURS = _env_float("CHECKIN_MIN_HOURS", 4)
+    CHECKIN_MAX_HOURS = _env_float("CHECKIN_MAX_HOURS", 10)
+    CHECKIN_QUIET_START = _env_int("CHECKIN_QUIET_START", 1)
+    CHECKIN_QUIET_END = _env_int("CHECKIN_QUIET_END", 8)
+    CHECKIN_DAILY_CAP = _env_int("CHECKIN_DAILY_CAP", 3)
+    CHECKIN_LLM = _env_bool("CHECKIN_LLM", False)
+    REMINDERS_ENABLED = _env_bool("REMINDERS_ENABLED", True)
+    WELCOME_ENABLED = _env_bool("WELCOME_ENABLED", True)
+    XP_ENABLED = _env_bool("XP_ENABLED", True)
+    XP_PER_MESSAGE = _env_int("XP_PER_MESSAGE", 15)
+    XP_COOLDOWN_SECONDS = _env_float("XP_COOLDOWN_SECONDS", 60)
+    AUTOMOD_DEFAULT = _env_bool("AUTOMOD_DEFAULT", False)
+    FACTS_ENABLED = _env_bool("FACTS_ENABLED", True)
+    # Simple chat may use a faster model; hard questions keep the strongest.
+    CF_FAST_MODEL = os.getenv("CF_FAST_MODEL", "").strip()
+
+    # --- 5.1 voice music --------------------------------------------------
+    MUSIC_ENABLED = _env_bool("MUSIC_ENABLED", True)
+    MUSIC_IDLE_SECONDS = _env_int("MUSIC_IDLE_SECONDS", 180)
+    MUSIC_DEFAULT_VOLUME = _env_int("MUSIC_DEFAULT_VOLUME", 50)  # percent
+    MUSIC_MAX_QUEUE = _env_int("MUSIC_MAX_QUEUE", 50)
+    FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg").strip() or "ffmpeg"
+
     BOT_NAME = os.getenv("BOT_NAME", "Bloomy AI").strip()
     DATABASE_PATH = os.getenv("DATABASE_PATH", "data/bloomy.db")
 
@@ -127,8 +153,8 @@ class Config:
     DEFAULT_PERSONALITY = "Friendly"
     DEFAULT_MEMORY_MODE = "normal"
 
-    MAX_HISTORY_CHARS = _env_int("MAX_HISTORY_CHARS", 3000)
-    MAX_HISTORY_MESSAGES = _env_int("MAX_HISTORY_MESSAGES", 8)
+    MAX_HISTORY_CHARS = _env_int("MAX_HISTORY_CHARS", 6000)
+    MAX_HISTORY_MESSAGES = _env_int("MAX_HISTORY_MESSAGES", 16)
     MAX_CONCURRENT_AI_REQUESTS = _env_int("MAX_CONCURRENT_AI_REQUESTS", 2)
     MAX_QUEUED_PER_CHANNEL = _env_int("MAX_QUEUED_PER_CHANNEL", 6)
     USER_COOLDOWN_SECONDS = _env_float("USER_COOLDOWN_SECONDS", 3)
