@@ -894,3 +894,173 @@ async def execute_server_action(action, guild, requester, bot_member,
         kind, getattr(guild, "id", "?"), getattr(requester, "id", "?"),
     )
     return ServerResult("ok", message, action)
+
+
+# ------------------------------------------------------- text confirmation
+_CONFIRM_YES = {
+    "نعم", "اي", "ايه", "إي", "ايوا", "أيوا", "نفذ", "نفّذ", "تنفيذ",
+    "نفذها", "نفذه", "تمام", "موافق", "اوك", "أوك", "اوكي", "yes", "y",
+    "execute", "confirm", "ok", "okay", "✅",
+}
+_CONFIRM_NO = {
+    "لا", "إلغاء", "الغاء", "ألغ", "الغ", "وقف", "كنسل", "no", "n",
+    "cancel", "❌",
+}
+
+
+def parse_text_confirmation(text):
+    """True/False if the whole short message is a confirmation reply.
+
+    Fallback for when the ✅ button is missed/expired: the requester can
+    just type «نفذ» / «نعم» (or «لا» / «إلغاء»). Only exact short replies
+    count, so normal chat is never swallowed.
+    """
+    cleaned = re.sub(r"[.!؟?،,]+$", "", str(text or "").strip()).strip()
+    cleaned = re.sub(r"^(?:يلا|طيب|خلاص)\s+", "", cleaned).strip()
+    low = cleaned.lower()
+    if low in _CONFIRM_YES:
+        return True
+    if low in _CONFIRM_NO:
+        return False
+    return None
+
+
+# ---------------------------------------------------------- server awareness
+_INFO_PATTERNS = [
+    ("members", re.compile(
+        r"(?:كم|عدد)\s+(?:عدد\s+)?(?:الأعضاء|الاعضاء|عضو|المتصلين|"
+        r"الاونلاين|الأونلاين)|members?\s+count|how\s+many\s+members", re.I)),
+    ("roles", re.compile(
+        r"(?:وش|ايش|إيش|ماهي|ما\s+هي|عدد|كم|اعرض|وريني|قائمة)\s+"
+        r"(?:ال)?(?:رتب|رولات|الرتب|الرولات)|what\s+roles|list\s+roles", re.I)),
+    ("channels", re.compile(
+        r"(?:وش|ايش|إيش|ماهي|ما\s+هي|عدد|كم|اعرض|وريني|قائمة)\s+"
+        r"(?:ال)?(?:رومات|قنوات|الرومات|القنوات|كاتقوري|الكاتقوري|"
+        r"أقسام|اقسام|الأقسام)|what\s+channels|list\s+channels", re.I)),
+    ("overview", re.compile(
+        r"(?:وش|ايش|إيش|ماذا)\s+(?:تقدر\s+)?(?:تشوف|شايف|تعرف|تشاهد)"
+        r"\s+(?:بالسيرفر|في\s+السيرفر|عندنا|هنا)|"
+        r"(?:وش|ايش)\s+(?:في|عندك\s+في)\s+السيرفر|"
+        r"معلومات\s+(?:عن\s+)?السيرفر|what\s+can\s+you\s+see|"
+        r"server\s+(?:info|overview)", re.I)),
+]
+
+
+def detect_server_info_request(text):
+    """Kind of server-info question, or None (normal chat/action)."""
+    raw = str(text or "").strip()
+    if not raw or len(raw) > 120:
+        return None
+    # Creation/management verbs are actions, not info questions.
+    if re.search(r"اصنع|سو\s|سوي|انشئ|احذف|غير\s+اسم|create|delete", raw, re.I):
+        return None
+    for kind, pattern in _INFO_PATTERNS:
+        if pattern.search(raw):
+            return kind
+    return None
+
+
+def _channel_kind(channel):
+    kind = str(getattr(channel, "type", "")).lower()
+    if "voice" in kind or "stage" in kind:
+        return "🔊"
+    return "#"
+
+
+def _guild_parts(guild):
+    categories = list(getattr(guild, "categories", []) or [])
+    channels = list(getattr(guild, "channels", []) or [])
+    # Real discord.py: guild.channels includes categories; mocks may not.
+    cat_ids = {getattr(c, "id", None) for c in categories}
+    plain = [c for c in channels if getattr(c, "id", None) not in cat_ids
+             and "categor" not in str(getattr(c, "type", "")).lower()]
+    roles = [r for r in (getattr(guild, "roles", []) or [])
+             if not (hasattr(r, "is_default") and r.is_default())
+             and getattr(r, "name", "") != "@everyone"]
+    roles.sort(key=lambda r: -getattr(r, "position", 0))
+    members = list(getattr(guild, "members", []) or [])
+    member_count = getattr(guild, "member_count", None) or len(members)
+    online = sum(1 for m in members
+                 if str(getattr(m, "status", "")).lower() not in
+                 ("offline", "invisible", ""))
+    return categories, plain, roles, member_count, online
+
+
+def format_server_info(guild, kind="overview"):
+    """Deterministic Arabic answer from actual guild data."""
+    if guild is None:
+        return ("ذا السؤال يحتاج سيرفر 🙏 كلّمني داخل السيرفر "
+                "وأوريك الرومات والرتب والأعضاء اللي أشوفهم.")
+    categories, channels, roles, member_count, online = _guild_parts(guild)
+    name = getattr(guild, "name", "السيرفر")
+    if kind == "members":
+        line = f"👥 أعضاء **{name}**: {member_count} عضو"
+        if online:
+            line += f"، منهم {online} متصل الحين"
+        return line + "."
+    if kind == "roles":
+        if not roles:
+            return f"🎭 ما أشوف رتب في **{name}** غير @everyone."
+        names = "، ".join(r.name for r in roles[:30])
+        extra = f" (+{len(roles) - 30} زيادة)" if len(roles) > 30 else ""
+        return f"🎭 رتب **{name}** ({len(roles)}): {names}{extra}"
+    if kind == "channels":
+        lines = [f"📂 رومات **{name}** ({len(channels)} روم، "
+                 f"{len(categories)} كاتقوري):"]
+        grouped = {}
+        loose = []
+        for ch in channels:
+            cat = getattr(ch, "category", None)
+            if cat is not None and getattr(cat, "name", None):
+                grouped.setdefault(cat.name, []).append(ch)
+            else:
+                loose.append(ch)
+        for cat in categories[:20]:
+            kids = grouped.get(cat.name) or list(
+                getattr(cat, "channels", []) or [])
+            names = "، ".join(
+                f"{_channel_kind(c)}{c.name}" for c in kids[:15]) or "فاضية"
+            lines.append(f"**{cat.name}**: {names}")
+        if loose:
+            lines.append("**بدون كاتقوري**: " + "، ".join(
+                f"{_channel_kind(c)}{c.name}" for c in loose[:15]))
+        if not categories and not channels:
+            lines.append("ما أشوف رومات لسى.")
+        return "\n".join(lines)
+    # overview: «وش تقدر تشوف بالسيرفر؟»
+    lines = [
+        f"👀 أشوف سيرفر **{name}**: {member_count} عضو"
+        + (f" ({online} متصل)" if online else "")
+        + f"، {len(categories)} كاتقوري، {len(channels)} روم، "
+          f"{len(roles)} رتبة.",
+    ]
+    if categories:
+        lines.append("📂 الكاتقوري: " + "، ".join(
+            c.name for c in categories[:12]))
+    if channels:
+        lines.append("💬 الرومات: " + "، ".join(
+            f"{_channel_kind(c)}{c.name}" for c in channels[:15])
+            + (f" (+{len(channels) - 15})" if len(channels) > 15 else ""))
+    if roles:
+        lines.append("🎭 الرتب: " + "، ".join(
+            r.name for r in roles[:12])
+            + (f" (+{len(roles) - 12})" if len(roles) > 12 else ""))
+    return "\n".join(lines)
+
+
+def server_context_block(guild):
+    """Compact factual block injected into the LLM prompt for guild chat."""
+    if guild is None:
+        return ""
+    categories, channels, roles, member_count, online = _guild_parts(guild)
+    parts = [
+        f"SERVER CONTEXT (real, current): name={getattr(guild, 'name', '?')}; "
+        f"members={member_count}; online={online}; "
+        f"categories={[c.name for c in categories[:12]]}; "
+        f"channels={[c.name for c in channels[:25]]}; "
+        f"roles={[r.name for r in roles[:20]]}.",
+        "When asked what you see in the server / its channels / roles / "
+        "member count, answer from this block only; never invent channels, "
+        "roles or counts that are not listed here.",
+    ]
+    return "\n".join(parts)
