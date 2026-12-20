@@ -18,7 +18,9 @@ from core.intent import (
     detect_intent, execute_auto_intent, format_search_prompt,
     guard_fake_attachment, parse_llm_intent,
 )
-from core.reactions import ReactionGate, pick_reaction
+from core.reactions import (
+    ReactionGate, detect_reaction_request, pick_reaction,
+)
 from core.server_admin import execute_server_action, parse_server_action
 
 
@@ -45,7 +47,7 @@ MEMORY_MODES = {
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
-BLOOMY_VERSION = "4.0.1"
+BLOOMY_VERSION = "4.0.3"
 reaction_gate = ReactionGate(
     chance=Config.REACTION_CHANCE,
     cooldown_seconds=Config.REACTION_COOLDOWN_SECONDS,
@@ -302,6 +304,41 @@ async def maybe_react(message, user_text, forced_emoji=None):
         pass  # missing Add Reactions permission etc.: stay silent
 
 
+
+async def add_explicit_reactions(target_message, emojis):
+    """Add user-requested reactions; returns how many actually landed.
+
+    Explicit requests («سوي لي رياكشن») bypass the sentiment chance roll
+    and cooldown entirely — the user asked, so it happens.
+    """
+    added = 0
+    for emoji in emojis:
+        try:
+            await target_message.add_reaction(emoji)
+            added += 1
+        except discord.HTTPException:
+            logger.warning("Explicit reaction failed | emoji=%s", emoji)
+    if added:
+        brain.stats["explicit_reactions"] = (
+            brain.stats.get("explicit_reactions", 0) + added
+        )
+    return added
+
+
+_REACTION_REPLIES = [
+    "تم يا وحش {emojis}",
+    "حاضر، خذ {emojis}",
+    "أبشر {emojis} كذا تمام؟",
+    "سويتها لك {emojis}",
+]
+
+
+def reaction_reply(emojis):
+    template = _REACTION_REPLIES[
+        brain.stats.get("explicit_reactions", 0) % len(_REACTION_REPLIES)
+    ]
+    return template.format(emojis="".join(emojis))
+
 async def seed_feedback_reactions(sent_message):
     """👍/👎 on Bloomy's own AI replies so users can rate them."""
     if not Config.FEEDBACK_REACTIONS or sent_message is None:
@@ -450,6 +487,26 @@ class ServerConfirmView(discord.ui.View):
 
 async def process_ai_message(message, user_message):
     guild_id = message.guild.id if message.guild else 0
+    # Explicit reaction request («سوي لي رياكشن»): just do it, no AI
+    # cooldown, no chance roll, no LLM saying it cannot.
+    requested = detect_reaction_request(user_message)
+    if requested:
+        if not Config.REACTIONS_ENABLED:
+            reply = "الرياكشنات مطفية من إعداداتي الحين 🙏 فعّلها وارجع اطلب."
+            await message.reply(reply, mention_author=False)
+            save_exchange(guild_id, message.author.id, user_message, reply)
+            return
+        added = await add_explicit_reactions(message, requested)
+        if added:
+            reply = reaction_reply(requested[:added])
+        else:
+            reply = "حاولت والله، بس ما عندي صلاحية رياكشنات في الروم ذا 🙏"
+        await message.reply(reply, mention_author=False)
+        save_exchange(guild_id, message.author.id, user_message, reply)
+        logger.info(
+            "Explicit reaction | emojis=%s added=%d", requested, added
+        )
+        return
     key = (guild_id, message.author.id)
     channel_id = message.channel.id
     if key in active_requests:
@@ -776,6 +833,25 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
     await interaction.response.defer(thinking=True)
     guild_id = interaction.guild_id or 0
     user_id = interaction.user.id
+    # «سوي لي رياكشن» inside /chat: no user message exists to react to,
+    # so the reactions land on Bloomy's reply.
+    requested = detect_reaction_request(message)
+    if requested and not image:
+        if not Config.REACTIONS_ENABLED:
+            await interaction.followup.send(
+                "الرياكشنات مطفية من إعداداتي الحين 🙏 فعّلها وارجع اطلب."
+            )
+            return
+        sent = await interaction.followup.send(
+            reaction_reply(requested), wait=True
+        )
+        added = await add_explicit_reactions(sent, requested)
+        if not added:
+            await interaction.followup.send(
+                "حاولت والله، بس ما عندي صلاحية رياكشنات هنا 🙏"
+            )
+        save_exchange(guild_id, user_id, message, reaction_reply(requested))
+        return
     key = (guild_id, user_id)
     if key in active_requests:
         await interaction.followup.send(
@@ -999,7 +1075,7 @@ async def imagine(interaction: discord.Interaction, prompt: str):
         image_bytes = await brain.generate_image(prompt)
         file = discord.File(fp=io.BytesIO(image_bytes), filename="bloomy_image.png")
         sent = await interaction.followup.send(
-            content=f"تم إنشاء الصورة بـ `{Config.CF_IMAGE_MODEL}`:",
+            content=f"🎨 تم! ذي صورتك: {prompt}",
             file=file, wait=True,
         )
         logger.info("Image sent as attachment (/imagine) | bytes=%d",
@@ -1579,6 +1655,7 @@ async def stats_command(interaction: discord.Interaction):
     embed.add_field(name="صور تلقائية (بدون أمر)", value=str(stats.get("auto_images", 0)))
     embed.add_field(name="بحث تلقائي (بدون أمر)", value=str(stats.get("auto_searches", 0)))
     embed.add_field(name="إجراءات إدارة سيرفر", value=str(stats.get("server_actions", 0)))
+    embed.add_field(name="رياكشنات بطلب صريح", value=str(stats.get("explicit_reactions", 0)))
     embed.add_field(name="مرفقات مزيفة مُنعت", value=str(stats.get("fake_attachments_blocked", 0)))
     embed.add_field(
         name="تقييم الردود 👍/👎",
