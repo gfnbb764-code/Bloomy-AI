@@ -270,6 +270,14 @@ _SEARCH_RECENCY = [
      "release"),
     (re.compile(r"\b(latest|current|today'?s|up to date)\b.*"
                 r"\b(price|news|version|update|score|weather)\b"), "latest"),
+    (re.compile(r"(وش|ايش|ما|كم)\s+(هو|هي)?\s*(عدد سكان|عاصمه|عاصمة|رئيس|ملك|اغنى|أغنى|اكبر|أكبر|اطول|أطول)|"
+                r"\b(who is the (president|king|ceo)|population of|capital of|richest|tallest|largest)\b"),
+     "factual"),
+    (re.compile(r"(اليوم|الان|حاليا|هالسنه|هالسنة|2026|2027).*(كم|وش|ايش|من)|"
+                r"\b(current|today|now|2026|2027)\b.*\b(who|what|how much|when)\b"),
+     "current"),
+    (re.compile(r"(اخر|احدث)\s+(اصدار|تحديث|نسخه|نسخة)|\b(latest|newest)\s+(version|update|release)\b"),
+     "version"),
 ]
 _GENERIC_QUERY_WORDS = _GENERIC_PROMPT_WORDS | {"عن", "على", "في", "about", "for"}
 
