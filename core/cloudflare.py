@@ -10,6 +10,7 @@ AI_PROVIDER=auto tries every configured provider in order
 Cloudflare -> Groq -> Gemini.
 """
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager
 import base64
 import logging
@@ -46,8 +47,42 @@ CF_MODEL_CATALOG = [
 ]
 
 
+# 5.3: five Google + five OpenAI models Hamoud asked for, ALL through
+# Cloudflare (his clarification: «ابي النماذج من كلاودفلير» — no
+# separate Gemini/OpenAI keys). Partner-model ids google/... and
+# openai/... are served by Cloudflare AI Gateway on the same account
+# token/endpoint as Workers AI, but billed from AI Gateway credits
+# (unified billing), NOT the free 10,000 Neurons/day. Without gateway
+# credits the call fails and generate() falls back honestly.
+# IDs verified 2026-12-21 against the Cloudflare AI Gateway catalog.
+# There is NO "gemini-3.1-flash": the 3.1 family on the gateway is
+# Flash-Lite plus 3.1 Pro, so "Flash 3.1" maps to google/gemini-3.1-pro
+# and is labeled as such. Fifth Google pick is 3.8 Flash (current
+# gateway Flash flagship; 2.5 Flash is rerouted/closed to new keys).
+_GATEWAY = "عبر Cloudflare AI Gateway — يحتاج رصيد Gateway (مو Neurons المجانية)"
+GOOGLE_MODEL_CATALOG = [
+    {"id": "google/gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash-Lite", "desc": f"Google — خفيف وسريع. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "google/gemini-3.1-pro", "label": "Gemini 3.1 Pro", "desc": f"Google — لا يوجد Flash 3.1؛ ذا أقرب نموذج 3.1 كامل على Cloudflare. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "google/gemini-3.1-flash-lite", "label": "Gemini 3.1 Flash-Lite", "desc": f"Google — سريع ورخيص. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "google/gemini-3.5-flash", "label": "Gemini 3.5 Flash", "desc": f"Google — Flash متوازن. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "google/gemini-3.8-flash", "label": "Gemini 3.8 Flash", "desc": f"Google — أحدث Flash والأذكى بعائلته. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+]
+OPENAI_MODEL_CATALOG = [
+    {"id": "openai/gpt-6.3-astra", "label": "GPT-6.3 Astra", "desc": f"OpenAI — الرائد لأصعب التفكير والبرمجة. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "openai/gpt-6.2-sol", "label": "GPT-6.2 Sol", "desc": f"OpenAI — توازن ذكاء وتكلفة. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "openai/gpt-6.1-sol", "label": "GPT-6.1 Sol", "desc": f"OpenAI — Sol أخف وأرخص. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "openai/gpt-6.1-terra", "label": "GPT-6.1 Terra", "desc": f"OpenAI — سريع وقوي بالصور. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+    {"id": "openai/gpt-6-luna", "label": "GPT-6 Luna", "desc": f"OpenAI — الأرخص للحجم الكبير. {_GATEWAY}", "vision": True, "paid": True, "provider": "cloudflare", "key_env": "", "gateway": True},
+]
+for _e in CF_MODEL_CATALOG:
+    _e.setdefault("provider", "cloudflare")
+    _e.setdefault("key_env", "")
+    _e.setdefault("label", _e["id"].split("/")[-1])
+MODEL_CATALOG = CF_MODEL_CATALOG + GOOGLE_MODEL_CATALOG + OPENAI_MODEL_CATALOG
+
+
 def catalog_entry(model_id):
-    for entry in CF_MODEL_CATALOG:
+    for entry in MODEL_CATALOG:
         if entry["id"] == model_id:
             return entry
     return None
@@ -69,7 +104,7 @@ class Provider:
         """Ordered (provider, model) attempts for one request."""
         if has_images:
             models = [self.vision_model, *self.vision_fallback_models]
-        elif text_override and self.name == "cloudflare":
+        elif text_override:
             models = [text_override, self.text_model, *self.fallback_models]
         else:
             models = [self.text_model, *self.fallback_models]
@@ -207,6 +242,8 @@ class BloomyBrain:
             "last_provider": None, "last_model": None,
         }
         self._closed = False
+        self._fallback_notice = contextvars.ContextVar(
+            "bloomy_fallback_notice", default="")
 
     @asynccontextmanager
     async def _slot(self):
@@ -272,6 +309,24 @@ class BloomyBrain:
                 ))
         return providers
 
+    def provider_named(self, name):
+        for provider in self.providers:
+            if provider.name == name:
+                return provider
+        return None
+
+    def model_available(self, entry):
+        """True when the entry's provider is actually configured."""
+        return bool(entry) and self.provider_named(entry["provider"]) is not None
+
+    def available_model_count(self):
+        """Models usable right now without extra billing: free CF."""
+        return sum(1 for e in MODEL_CATALOG
+                   if self.model_available(e) and not e.get("paid"))
+
+    def gateway_model_count(self):
+        return sum(1 for e in MODEL_CATALOG if e.get("gateway"))
+
     @staticmethod
     def classify_difficulty(message):
         """'hard' for code/math/logic/long asks, else 'simple'."""
@@ -289,10 +344,30 @@ class BloomyBrain:
             return "hard"
         return "simple"
 
+    def pop_fallback_notice(self):
+        notice = self._fallback_notice.get()
+        self._fallback_notice.set("")
+        return notice
+
     def route_for(self, has_images, text_override=None, message=None):
         route = []
+        entry = catalog_entry(text_override) if text_override else None
+        if entry and entry["provider"] != "cloudflare":
+            target = self.provider_named(entry["provider"])
+            if target is not None:
+                route.append((target, entry["id"]))
+            # else: key missing -> default route; generate() adds an
+            # honest notice naming the missing .env variable.
         for provider in self.providers:
-            route.extend(provider.route(has_images, text_override))
+            override = text_override if (
+                not entry or entry["provider"] == provider.name) else None
+            route.extend(provider.route(has_images, override))
+        seen, deduped = set(), []
+        for provider, model in route:
+            if (provider.name, model) not in seen:
+                seen.add((provider.name, model))
+                deduped.append((provider, model))
+        route = deduped
         # Hard questions keep the strongest model first (route order);
         # simple chat may start from a configured faster model.
         if (not has_images and not text_override and message is not None
@@ -452,6 +527,15 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
             # Some OpenAI-compatible endpoints only accept max_tokens.
             details = str(exc).lower()
             if (
+                _status_code(exc) == 400 and "temperature" in details
+                and "temperature" in kwargs
+            ):
+                kwargs.pop("temperature")
+                response = await asyncio.wait_for(
+                    provider.client.chat.completions.create(**kwargs),
+                    timeout=Config.AI_TIMEOUT_SECONDS,
+                )
+            elif (
                 not provider.use_max_tokens
                 and _status_code(exc) == 400
                 and "max_completion_tokens" in details
@@ -518,6 +602,12 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
             messages.append({"role": "user", "content": message})
 
         route = self.route_for(bool(images), model_override, message=message)
+        self._fallback_notice.set("")
+        _entry = catalog_entry(model_override) if model_override else None
+        if _entry and not self.model_available(_entry):
+            self._fallback_notice.set(
+                f"⚠️ النموذج المختار `{_entry['id']}` غير متاح "
+                "بإعدادات Cloudflare الحالية، فرديت بالنموذج الأساسي.\n\n")
         self.stats["requests"] += 1
         started = time.monotonic()
         last_kind, last_provider = "other", route[0][0].name if route else "?"
@@ -550,6 +640,16 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
                             "AI inference completed in %.2fs | provider=%s model=%s",
                             latency, provider.name, model,
                         )
+                        if model_override and model != model_override \
+                                and not self._fallback_notice.get():
+                            _why = (" (غالبًا يحتاج رصيد AI Gateway "
+                                    "بحساب Cloudflare)"
+                                    if _entry and _entry.get("gateway")
+                                    else "")
+                            self._fallback_notice.set(
+                                f"⚠️ النموذج المختار `{model_override}` "
+                                f"ما رد{_why}، فرجعت تلقائيًا إلى "
+                                f"`{model}`.\n\n")
                         return answer
                     # Empty completion: fall through to the next model.
                     last_kind, last_provider = "transient", provider.name
