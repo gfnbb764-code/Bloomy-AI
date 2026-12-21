@@ -141,7 +141,8 @@ class Config:
 
     # --- 5.1 voice music --------------------------------------------------
     MUSIC_ENABLED = _env_bool("MUSIC_ENABLED", True)
-    MUSIC_IDLE_SECONDS = _env_int("MUSIC_IDLE_SECONDS", 60)  # 5.5: leave voice fast when idle
+    # 5.6 hard cap: stale .env (180 live) must never raise idle past 60.
+    MUSIC_IDLE_SECONDS = min(60, max(10, _env_int("MUSIC_IDLE_SECONDS", 60)))
     MUSIC_DEFAULT_VOLUME = _env_int("MUSIC_DEFAULT_VOLUME", 50)  # percent
     MUSIC_MAX_QUEUE = _env_int("MUSIC_MAX_QUEUE", 20)  # 5.5 CPU guard
     FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg").strip() or "ffmpeg"
