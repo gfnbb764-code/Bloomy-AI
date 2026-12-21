@@ -52,14 +52,17 @@ def resolved_ffmpeg_path(ffmpeg_path="ffmpeg"):
     candidates = []
     if ffmpeg_path and os.path.sep in str(ffmpeg_path):
         candidates.append(str(ffmpeg_path))
-    found = shutil.which(ffmpeg_path or "ffmpeg")
-    if found:
-        candidates.append(found)
+    # 5.6: prefer imageio-ffmpeg's bundled binary over the host's
+    # /usr/bin/ffmpeg, whose -version hung 5s live on Wispbyte and
+    # got a present ffmpeg judged missing.
     try:
         import imageio_ffmpeg
         candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
     except Exception:
         pass
+    found = shutil.which(ffmpeg_path or "ffmpeg")
+    if found:
+        candidates.append(found)
     candidates.append(os.path.join(os.getcwd(), "bin", "ffmpeg"))
     candidates.append(os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -78,16 +81,21 @@ def ffmpeg_probe(ffmpeg_path="ffmpeg"):
     if not exe:
         result = (False, "")
     else:
+        # 5.6: an existing executable IS found. -version is only for
+        # the log line; a slow/hung probe (5s timeout live) must not
+        # flip a present ffmpeg to missing. Short timeout, child is
+        # killed by subprocess.run on expiry, startup never stalls.
         try:
             out = subprocess.run(
                 [exe, "-version"], capture_output=True, text=True,
-                timeout=5)
+                timeout=2)
             line = (out.stdout or out.stderr or "").splitlines()
             result = (True, line[0].strip() if line else exe)
-        except Exception as exc:  # present but not runnable
-            logger.warning("ffmpeg probe failed | path=%s error=%s",
-                           exe, exc)
-            result = (False, "")
+        except Exception as exc:
+            logger.warning(
+                "ffmpeg probe slow/failed but binary present, using it "
+                "| path=%s error=%s", exe, exc)
+            result = (True, exe)
     _FFMPEG_PROBE_CACHE[ffmpeg_path] = result
     return result
 
@@ -109,15 +117,15 @@ def voice_available(ffmpeg_path="ffmpeg"):
     """(ok, [Arabic reasons]) — checked at startup and before joining."""
     reasons = []
     if yt_dlp is None:
-        reasons.append("مكتبة yt-dlp مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
+        reasons.append("مكتبة yt-dlp مو مثبّتة (ارفع requirements.txt 5.6 وأعد التشغيل)")
     if not _NACL_OK:
-        reasons.append("مكتبة PyNaCl مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
+        reasons.append("مكتبة PyNaCl مو مثبّتة (ارفع requirements.txt 5.6 وأعد التشغيل)")
     if not _DAVEY_OK:
-        reasons.append("مكتبة davey مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
+        reasons.append("مكتبة davey مو مثبّتة (ارفع requirements.txt 5.6 وأعد التشغيل)")
     if not ffmpeg_probe(ffmpeg_path)[0]:
         reasons.append(
-            "برنامج ffmpeg مو موجود على الاستضافة (أضف "
-            "imageio-ffmpeg==0.6.0 إلى PY_PACKAGES باللوحة وأعد التشغيل)")
+            "برنامج ffmpeg مو موجود (ارفع requirements.txt نسخة 5.6 "
+            "وأعد التشغيل، يثبّت imageio-ffmpeg تلقائيًا)")
     return (not reasons), reasons
 
 
@@ -783,12 +791,12 @@ class MusicManager:
 
     def _likely_cause(self, player, vc, ffmpeg_found):
         if not ffmpeg_found:
-            return ("ffmpeg مو موجود على الاستضافة — أضف "
-                    "imageio-ffmpeg==0.6.0 إلى PY_PACKAGES وأعد التشغيل")
+            return ("ffmpeg مو موجود — ارفع requirements.txt نسخة 5.6 "
+                    "وأعد التشغيل، يثبّت imageio-ffmpeg تلقائيًا")
         if yt_dlp is None:
-            return "yt-dlp مو مثبّتة — أضفها إلى PY_PACKAGES"
+            return "yt-dlp مو مثبّتة — ارفع requirements.txt 5.6 وأعد التشغيل"
         if not _NACL_OK or not _DAVEY_OK:
-            return "PyNaCl/davey ناقصة — أضفها إلى PY_PACKAGES"
+            return "PyNaCl/davey ناقصة — ارفع requirements.txt 5.6 وأعد التشغيل"
         if not opus_loaded():
             return "مكتبة opus ما تحمّلت على الاستضافة"
         if LAST_RESOLVE_ERROR["cause"]:
