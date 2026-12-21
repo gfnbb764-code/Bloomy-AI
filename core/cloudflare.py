@@ -81,6 +81,22 @@ for _e in CF_MODEL_CATALOG:
 MODEL_CATALOG = CF_MODEL_CATALOG + GOOGLE_MODEL_CATALOG + OPENAI_MODEL_CATALOG
 
 
+def model_pages():
+    """5.4: /models pages — one section per page so NOTHING is cut by
+    Discord's 25-option select limit or the 4000-char embed cap (the
+    5.3 single embed+select hid the Google/OpenAI ten from Hamoud)."""
+    return [
+        ("🆓 Workers AI — ضمن الحد المجاني",
+         [e for e in CF_MODEL_CATALOG if not e["paid"]]),
+        ("💳 Workers Paid فقط",
+         [e for e in CF_MODEL_CATALOG if e["paid"]]),
+        ("🌐 Google عبر AI Gateway (يحتاج رصيد Gateway)",
+         list(GOOGLE_MODEL_CATALOG)),
+        ("🌐 OpenAI عبر AI Gateway (يحتاج رصيد Gateway)",
+         list(OPENAI_MODEL_CATALOG)),
+    ]
+
+
 def catalog_entry(model_id):
     for entry in MODEL_CATALOG:
         if entry["id"] == model_id:
