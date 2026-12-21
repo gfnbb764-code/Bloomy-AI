@@ -131,6 +131,8 @@ class Track:
     thumbnail: str = ""
     requester: str = ""
     query: str = ""
+    acodec: str = ""
+    ext: str = ""
 
     def duration_text(self):
         if not self.duration:
@@ -293,22 +295,31 @@ def _extract_query(t):
 
 # ---------------------------------------------------------------- resolver
 YTDL_OPTS = {
-    # m4a/AAC first: ffmpeg decodes it everywhere; opus/webm second.
-    "format": "bestaudio[ext=m4a]/bestaudio[acodec!=none]/bestaudio/best",
+    # 5.5 CPU guard: low-bitrate opus first so ffmpeg can pass it
+    # through with codec=copy (almost no encode CPU on free hosts);
+    # m4a/AAC second, everything capped at 128k.
+    "format": ("bestaudio[acodec=opus][abr<=96]/bestaudio[ext=m4a][abr<=128]"
+               "/bestaudio[abr<=128]/bestaudio/best"),
     "quiet": True,
     "no_warnings": False,
     "noplaylist": True,
     "default_search": "ytsearch1",
     "source_address": "0.0.0.0",
     "extract_flat": False,
-    "retries": 3,
-    "fragment_retries": 3,
-    "socket_timeout": 15,
+    "retries": 1,  # 5.5 CPU guard (was 3+3 per attempt)
+    "fragment_retries": 1,
+    "socket_timeout": 10,
     "http_headers": {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
                                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                                    "Chrome/120.0 Safari/537.36"},
 }
-ALT_FORMAT = "bestaudio[ext=webm]/bestaudio/best"
+ALT_FORMAT = "bestaudio[ext=m4a][abr<=128]/bestaudio[abr<=128]/bestaudio/best"
+# 5.5 CPU guard constants (asserted by tests/test_v55.py)
+MAX_RESOLVE_ATTEMPTS = 3
+RESOLVE_ATTEMPT_DELAY_SECONDS = 2.0
+FFMPEG_BEFORE_OPTIONS = ("-reconnect 1 -reconnect_streamed 1 "
+                         "-reconnect_delay_max 5 -nostdin -threads 1")
+OPUS_BITRATE_KBPS = 64
 
 
 def _extract_sync(query, ydl_factory=None, format_override=""):
@@ -375,7 +386,11 @@ async def resolve_track(query, requester="", ydl_factory=None,
         attempts.append((f"scsearch1:{query}", ""))
     info = None
     last_exc = None
+    attempts = attempts[:MAX_RESOLVE_ATTEMPTS]
     for i, (target, fmt) in enumerate(attempts, 1):
+        if i > 1:
+            # 5.5: never hammer sources back-to-back on failure.
+            await asyncio.sleep(RESOLVE_ATTEMPT_DELAY_SECONDS)
         logger.info("resolve attempt %d/%d | target=%r format=%r",
                     i, len(attempts), target[:80], fmt or "primary")
         try:
@@ -417,6 +432,8 @@ async def resolve_track(query, requester="", ydl_factory=None,
         thumbnail=info.get("thumbnail") or "",
         requester=requester,
         query=query,
+        acodec=str(info.get("acodec") or ""),
+        ext=str(info.get("ext") or ""),
     )
 
 
@@ -452,8 +469,8 @@ class GuildPlayer:
 class MusicManager:
     """Per-guild queues + playback. Source factory injectable for tests."""
 
-    def __init__(self, bot, idle_seconds=180, default_volume=0.5,
-                 max_queue=50, ffmpeg_path="ffmpeg", source_factory=None,
+    def __init__(self, bot, idle_seconds=60, default_volume=0.5,
+                 max_queue=20, ffmpeg_path="ffmpeg", source_factory=None,
                  resolver=None):
         self.bot = bot
         self.idle_seconds = idle_seconds
@@ -471,16 +488,28 @@ class MusicManager:
         return self.players[guild_id]
 
     def _ffmpeg_source(self, track, volume):
+        """5.5 CPU guard: opus passthrough when the stream already is
+        opus (codec=copy, ~zero encode CPU); otherwise one light
+        64k opus encode in ffmpeg (threads=1). The old path decoded
+        to PCM, scaled every frame in Python (PCMVolumeTransformer)
+        and re-encoded opus in discord.py's voice thread — the
+        heaviest possible route on a free host. Volume is baked in
+        via -af for the encode path; passthrough keeps source level."""
         exe = resolved_ffmpeg_path(self.ffmpeg_path) or self.ffmpeg_path
-        logger.info("ffmpeg source | exe=%s title=%r", exe, track.title)
-        audio = discord.FFmpegPCMAudio(
-            track.stream_url,
-            executable=exe,
-            before_options="-reconnect 1 -reconnect_streamed 1 "
-                           "-reconnect_delay_max 5 -nostdin",
-            options="-vn -ar 48000 -ac 2",
-        )
-        return discord.PCMVolumeTransformer(audio, volume=volume)
+        is_opus = "opus" in (getattr(track, "acodec", "") or "").lower()
+        logger.info("ffmpeg source | exe=%s title=%r acodec=%s passthrough=%s",
+                    exe, track.title, getattr(track, "acodec", ""), is_opus)
+        if is_opus:
+            return discord.FFmpegOpusAudio(
+                track.stream_url, executable=exe, codec="copy",
+                before_options=FFMPEG_BEFORE_OPTIONS,
+                options="-vn -threads 1")
+        vol = max(0.05, min(1.0, volume or 0.5))
+        return discord.FFmpegOpusAudio(
+            track.stream_url, executable=exe, codec="libopus",
+            bitrate=OPUS_BITRATE_KBPS,
+            before_options=FFMPEG_BEFORE_OPTIONS,
+            options=f"-vn -threads 1 -ar 48000 -ac 2 -af volume={vol:.2f}")
 
     # ------------------------------------------------------------ joining
     async def join(self, guild, channel):
@@ -672,6 +701,7 @@ class MusicManager:
                 player,
                 "⚠️ الأغنية وقفت بسرعة وما طلع صوت، أعيد استخراجها "
                 "بصيغة ثانية وأشغّلها من جديد…")
+            await asyncio.sleep(RESOLVE_ATTEMPT_DELAY_SECONDS)
             retry = await self.resolver(
                 track.query, requester=track.requester,
                 format_override=ALT_FORMAT) \
@@ -848,9 +878,9 @@ class MusicManager:
     def set_volume(self, guild, percent):
         player = self.player(guild.id)
         player.volume = max(0.0, min(1.0, percent / 100))
-        vc = guild.voice_client
-        if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
-            vc.source.volume = player.volume
+        # 5.5: opus source has no live volume knob (that was the PCM
+        # transformer we removed for CPU); stored value applies to
+        # the next track's encode. Passthrough keeps source level.
         return int(player.volume * 100)
 
 
