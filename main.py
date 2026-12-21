@@ -13,7 +13,11 @@ from discord.ext import commands
 
 from config import Config
 from core.memory import Memory
-from core.cloudflare import BloomyBrain, CF_MODEL_CATALOG, catalog_entry
+from core.cloudflare import (
+    BloomyBrain, CF_MODEL_CATALOG, GOOGLE_MODEL_CATALOG, MODEL_CATALOG,
+    OPENAI_MODEL_CATALOG, catalog_entry,
+)
+from core import filesend
 from core.intent import (
     AutoResult, detect_intent, execute_auto_intent, format_search_prompt,
     guard_fake_attachment, parse_llm_intent,
@@ -59,7 +63,7 @@ MEMORY_MODES = {
 }
 
 DEFAULT_PERSONALITIES = BloomyBrain.PERSONALITIES.copy()
-BLOOMY_VERSION = "5.2"
+BLOOMY_VERSION = "5.3"
 reaction_gate = ReactionGate(
     chance=Config.REACTION_CHANCE,
     cooldown_seconds=Config.REACTION_COOLDOWN_SECONDS,
@@ -74,6 +78,8 @@ user_inflight = InflightTracker(Config.MAX_INFLIGHT_PER_USER)
 # Pending ✅/❌ confirmations keyed (guild_id, channel_id, user_id) so a
 # typed «نفذ»/«نعم» works even if the button is missed.
 pending_confirmations = {}
+# 5.3: last code/content per user so «عطني الملف» sends a real file.
+last_file_content = {}
 CONFIRM_TIMEOUT_SECONDS = 600  # 10 minutes, was 60 (button vanished)
 
 
@@ -243,6 +249,13 @@ async def build_ai_response(guild_id, user_id, user_message, save_history=True, 
         model_override=model_override,
     )
 
+    notice = brain.pop_fallback_notice()
+    if notice:
+        response = notice + response
+    _lang, _code = filesend.extract_code(response)
+    if _code.strip():
+        last_file_content[(guild_id, user_id)] = (
+            _code, filesend.LANG_EXT.get(_lang, "bloomy.txt"))
     if save_history:
         memory.add_message(guild_id, user_id, "user", user_message, personality=personality)
         memory.add_message(guild_id, user_id, "assistant", response, personality=personality)
@@ -328,6 +341,60 @@ async def guard_ai_answer(answer, user_text, guild_id, user_id,
         )
         return AutoResult("text", text=correction)
     return None
+
+
+async def resolve_file_payload(req, guild_id, user_id, user_text):
+    """(filename, content) for a file request, or (filename, '').
+
+    Known content (last code in memory/history) is sent as-is; a topic
+    request generates the file body with the model (content only).
+    """
+    history = recent_history(guild_id, user_id)
+    content, hint = last_file_content.get((guild_id, user_id), ("", ""))
+    if not content:
+        content, hint = filesend.last_content(history)
+    filename = req.filename or hint or "bloomy.txt"
+    if content:
+        return filename, content
+    topic = (req.topic or "").strip()
+    # Bare «عطني الملف» with nothing known: do not invent a file.
+    if not topic or filesend.normalize(topic) in (
+            "عطني الملف مو الرساله", "عطني الملف", "الملف", "كملف"):
+        return filename, ""
+    answer = await build_ai_response(
+        guild_id, user_id,
+        "المستخدم طلب ملفًا. اكتب محتوى الملف فقط، كاملًا وجاهزًا "
+        f"للحفظ باسم {filename}، بدون أي شرح أو مقدمة أو وعد بالإرسال. "
+        f"الطلب: {topic}",
+        save_history=False,
+    )
+    _lang, code = filesend.extract_code(answer)
+    return filename, (code or filesend.strip_file_claim(answer)).strip()
+
+
+async def send_real_file(message, guild_id, user_id, user_text, req):
+    """Send the requested file as a real attachment. True if handled."""
+    filename, content = await resolve_file_payload(
+        req, guild_id, user_id, user_text)
+    if not content:
+        reply = ("أبشر أرسله لك ملف فعليًا، بس وش محتواه؟ "
+                 "اكتب لي الكود/النص أو اطلبه أول، وبعدها قول "
+                 "«عطني الملف» وأرسله مرفقًا على طول 📎")
+        await message.reply(reply, mention_author=False)
+        save_exchange(guild_id, user_id, user_text, reply)
+        return True
+    file = discord.File(fp=io.BytesIO(content.encode("utf-8")),
+                        filename=filename)
+    caption = f"📎 تفضل، ذا الملف فعليًا: `{filename}`"
+    sent = await message.reply(caption, file=file, mention_author=False)
+    logger.info("File sent as attachment | filename=%s bytes=%d",
+                filename, len(content.encode("utf-8")))
+    brain.stats["files_sent"] = brain.stats.get("files_sent", 0) + 1
+    last_file_content[(guild_id, user_id)] = (content, filename)
+    save_exchange(guild_id, user_id, user_text,
+                  f"[أرسلت ملف: {filename}]\n```\n{content[:1500]}\n```")
+    await seed_feedback_reactions(sent)
+    return True
 
 
 async def maybe_react(message, user_text, forced_emoji=None):
@@ -683,6 +750,17 @@ async def process_ai_message(message, user_message):
         save_exchange(guild_id, message.author.id, user_message, reply)
         await maybe_react(message, user_message, forced_emoji="👀")
         return
+    # 5.3 real file sending («عطني الملف مو الرسالة») and «تمام» after
+    # an unfulfilled file promise — deterministic, before the model.
+    _history = recent_history(guild_id, message.author.id)
+    file_req = filesend.detect_file_request(user_message, _history) or \
+        filesend.affirmation_file_request(user_message, _history)
+    if file_req is not None:
+        async with message.channel.typing():
+            await send_real_file(message, guild_id, message.author.id,
+                                 user_message, file_req)
+        await maybe_react(message, user_message, forced_emoji="📎")
+        return
     if await natural_voice_request(message, user_message):
         return
     if await natural_feature_request(message, user_message):
@@ -844,6 +922,26 @@ async def process_ai_message(message, user_message):
                 answer, user_message, guild_id, message.author.id,
                 user_attached_image=bool(images),
             )
+        # 5.3 claim guard: a promise/claim of sending a file with no
+        # attachment becomes a REAL file send, never a bare promise.
+        if filesend.claims_file_send(answer):
+            logger.warning(
+                "Fake file-send claim intercepted | user_text=%r",
+                str(user_message)[:120])
+            brain.stats["fake_file_claims_blocked"] = (
+                brain.stats.get("fake_file_claims_blocked", 0) + 1)
+            _lang, _code = filesend.extract_code(answer)
+            if _code.strip():
+                last_file_content[(guild_id, message.author.id)] = (
+                    _code, filesend.LANG_EXT.get(_lang, "bloomy.txt"))
+            req = filesend.FileRequest(
+                filename=filesend.infer_filename(
+                    user_message, _history, answer),
+                topic=user_message, reason="claim guard")
+            await send_real_file(message, guild_id, message.author.id,
+                                 user_message, req)
+            await maybe_react(message, user_message, forced_emoji="📎")
+            return
         if guarded is not None and guarded.kind == "image" and guarded.image_bytes:
             file = discord.File(
                 fp=io.BytesIO(guarded.image_bytes),
@@ -1018,7 +1116,9 @@ async def on_ready():
     logger.info(
         "%s online | version=%s | user_id=%s | servers=%s | model=%s | "
         "auto_image=%s auto_search=%s server_mgmt=%s reactions=%s "
-        "feedback=%s image_model=%s voice_available=%s",
+        "feedback=%s image_model=%s voice_available=%s "
+        "file_send=True voice_diag=True ffmpeg=%s "
+        "models_available=%s models_gateway_paid=%s",
         Config.BOT_NAME, BLOOMY_VERSION,
         bot.user.id if bot.user else "unknown",
         len(bot.guilds),
@@ -1027,7 +1127,22 @@ async def on_ready():
         Config.REACTIONS_ENABLED, Config.FEEDBACK_REACTIONS,
         Config.CF_IMAGE_MODEL,
         music_mod.voice_available(Config.FFMPEG_PATH)[0],
+        "found" if music_mod.ffmpeg_probe(Config.FFMPEG_PATH)[0]
+        else "missing",
+        brain.available_model_count(),
+        brain.gateway_model_count(),
     )
+    _ff_found, _ff_version = music_mod.ffmpeg_probe(Config.FFMPEG_PATH)
+    logger.info("ffmpeg probe | found=%s version=%r opus=%s",
+                _ff_found, _ff_version, music_mod.opus_loaded())
+    _vok, _vreasons = music_mod.voice_available(Config.FFMPEG_PATH)
+    if not _vok:
+        logger.warning(
+            "Voice/music unavailable: %s | To enable on Wispbyte set panel "
+            "variable PY_PACKAGES=yt-dlp==2026.12.12 PyNaCl==1.6.2 "
+            "davey==0.2.1 then restart once. Core bot works without it.",
+            "; ".join(_vreasons),
+        )
 
 
 @bot.event
@@ -1173,6 +1288,31 @@ async def chat(interaction: discord.Interaction, message: str, image: discord.At
             else:
                 await interaction.followup.send(result.message)
                 save_exchange(guild_id, user_id, message, result.message)
+            return
+        # 5.3 real file sending inside /chat too.
+        _hist = recent_history(guild_id, user_id)
+        file_req = filesend.detect_file_request(message, _hist) or \
+            filesend.affirmation_file_request(message, _hist)
+        if file_req is not None:
+            filename, content = await resolve_file_payload(
+                file_req, guild_id, user_id, message)
+            if content:
+                file = discord.File(
+                    fp=io.BytesIO(content.encode("utf-8")),
+                    filename=filename)
+                sent = await interaction.followup.send(
+                    f"📎 تفضل، ذا الملف فعليًا: `{filename}`",
+                    file=file, wait=True)
+                brain.stats["files_sent"] = (
+                    brain.stats.get("files_sent", 0) + 1)
+                last_file_content[(guild_id, user_id)] = (content, filename)
+                save_exchange(guild_id, user_id, message,
+                              f"[أرسلت ملف: {filename}]")
+                await seed_feedback_reactions(sent)
+            else:
+                await interaction.followup.send(
+                    "أبشر أرسله ملف فعليًا، بس وش محتواه؟ اكتب الكود/النص "
+                    "أو اطلبه أول وبعدها قول «عطني الملف» 📎")
             return
         # Natural requests work inside /chat too: «سو صورة...» / «ابحث عن...»
         intent = detect_message_intent(message, has_attachment=bool(images),
@@ -1839,15 +1979,18 @@ async def model_command(interaction: discord.Interaction):
 
 
 class ModelSelectView(discord.ui.View):
-    """Admin-only runtime switch of the guild's Cloudflare text model."""
+    """Admin-only runtime switch of the guild's text model (all CF)."""
 
     def __init__(self, guild_id, current_model):
         super().__init__(timeout=180)
         self.guild_id = guild_id
         options = []
-        for entry in CF_MODEL_CATALOG:
-            label = entry["id"].split("/")[-1][:90]
-            if entry["paid"]:
+        for entry in MODEL_CATALOG:
+            label = entry.get("label") or entry["id"].split("/")[-1]
+            label = label[:90]
+            if entry.get("gateway"):
+                label += " 🌐💳"
+            elif entry["paid"]:
                 label += " 💳"
             options.append(discord.SelectOption(
                 label=label,
@@ -1878,11 +2021,18 @@ class ModelSelectView(discord.ui.View):
             )
             return
         set_guild_setting(self.guild_id, "cf_text_model", selected)
-        warning = (
-            "\n⚠️ هذا النموذج يحتاج خطة Workers Paid؛ إذا حسابك مجاني "
-            "بيرجع البوت تلقائياً للاحتياطي المجاني."
-            if entry["paid"] else ""
-        )
+        if entry.get("gateway"):
+            warning = (
+                "\n🌐 ذا نموذج شريك عبر Cloudflare AI Gateway: يشتغل "
+                "بحساب Cloudflare نفسه بدون مفتاح خارجي، لكنه يحتاج "
+                "رصيد AI Gateway (مو Neurons المجانية). إذا ما فيه "
+                "رصيد بيرجع البوت تلقائيًا للنموذج الأساسي وينبّهك.")
+        elif entry["paid"]:
+            warning = (
+                "\n⚠️ هذا النموذج يحتاج خطة Workers Paid؛ إذا حسابك "
+                "مجاني بيرجع البوت تلقائياً للاحتياطي المجاني.")
+        else:
+            warning = ""
         await interaction.response.send_message(
             f"تم تبديل نموذج النص في هذا السيرفر إلى `{selected}`.{warning}",
             ephemeral=True,
@@ -1897,29 +2047,41 @@ class ModelSelectView(discord.ui.View):
         )
 
 
-@bot.tree.command(name="models", description="نماذج Cloudflare المتاحة وتبديل نموذج السيرفر")
+@bot.tree.command(name="models", description="كل النماذج عبر Cloudflare وتبديل نموذج السيرفر")
 async def models_command(interaction: discord.Interaction):
     guild_id = interaction.guild_id or 0
     current = ""
     if guild_id:
         current = get_guild_setting(guild_id, "cf_text_model", "") or ""
     active = current if catalog_entry(current) else Config.CF_MODEL
-    free_lines, paid_lines = [], []
-    for entry in CF_MODEL_CATALOG:
-        mark = "✅ " if entry["id"] == active else "• "
-        vision = " 👁️" if entry["vision"] else ""
-        line = f"{mark}`{entry['id']}`{vision}\n{entry['desc']}"
-        (paid_lines if entry["paid"] else free_lines).append(line)
+
+    def _lines(entries):
+        out = []
+        for entry in entries:
+            mark = "✅ " if entry["id"] == active else "• "
+            vision = " 👁️" if entry["vision"] else ""
+            out.append(f"{mark}**{entry.get('label', entry['id'])}** "
+                       f"`{entry['id']}`{vision}")
+        return "\n".join(out)
+
+    free_cf = [e for e in CF_MODEL_CATALOG if not e["paid"]]
+    paid_cf = [e for e in CF_MODEL_CATALOG if e["paid"]]
     embed = discord.Embed(
-        title="☁️ نماذج Cloudflare Workers AI",
+        title="☁️ نماذج Bloomy — كلها عبر Cloudflare",
         description=(
             f"النموذج الحالي لهذا السيرفر: `{active}`\n"
-            f"نموذج الصور: `{Config.CF_VISION_MODEL}` 👁️\n"
-            f"توليد الصور (/imagine): `{Config.CF_IMAGE_MODEL}`\n\n"
-            "**ضمن الحد المجاني (10,000 Neurons يومياً):**\n"
-            + "\n".join(free_lines)
-            + "\n\n**💳 Workers Paid فقط:**\n"
-            + "\n".join(paid_lines)
+            f"متاح فعليًا بدون دفع إضافي: {brain.available_model_count()} "
+            f"نموذج | نماذج Gateway: {brain.gateway_model_count()}\n\n"
+            "**🆓 Workers AI — ضمن الحد المجاني (10,000 Neurons يوميًا):**\n"
+            + _lines(free_cf)
+            + "\n\n**💳 Workers Paid فقط:**\n" + _lines(paid_cf)
+            + "\n\n**🌐 Google عبر AI Gateway (يحتاج رصيد Gateway):**\n"
+            + _lines(GOOGLE_MODEL_CATALOG)
+            + "\n\n**🌐 OpenAI عبر AI Gateway (يحتاج رصيد Gateway):**\n"
+            + _lines(OPENAI_MODEL_CATALOG)
+            + "\n\nنماذج Gateway تشتغل بحساب Cloudflare نفسه بدون "
+              "مفاتيح خارجية، لكنها مدفوعة برصيد Gateway؛ بدون رصيد "
+              "يرجع البوت للنموذج الأساسي وينبّهك بصدق."
         )[:4000],
         color=bui.BRAND,
     )
@@ -2640,12 +2802,39 @@ async def handle_voice_request(guild, member, text_channel, req):
     if guild is None:
         return "الفويس يحتاج سيرفر، ما يشتغل بالخاص 🙏", None, None
     ok, reasons = music_mod.voice_available(Config.FFMPEG_PATH)
-    if not ok:
+    if not ok and req.action != "diag":
         return ("ما أقدر أشغّل موسيقى الحين عشان الاستضافة ناقصها: "
                 + "، ".join(reasons) + " 🙏"), None, None
     player = music_manager.player(guild.id)
     player.text_channel = text_channel
     vc = guild.voice_client
+
+    if req.action == "diag":
+        d = music_manager.diagnostics(guild)
+        lines = [
+            f"متصل بالفويس: {'✅ ' + d['channel'] if d['connected'] else '❌ لا'}",
+            f"يشغّل الحين: {'✅' if d['playing'] else '❌'}"
+            + (f" — {d['current']} ({d['elapsed']}ث/{d['duration']}ث)"
+               if d["current"] else ""),
+            f"موقوف مؤقتًا: {'✅' if d['paused'] else '❌'} | "
+            f"الصوت: {d['volume']}% | بالقائمة: {d['queue']}",
+            f"ffmpeg: {'✅ ' + d['ffmpeg_version'][:60] if d['ffmpeg_found'] else '❌ مو موجود'}",
+            f"yt-dlp: {'✅' if d['yt_dlp'] else '❌'} | "
+            f"PyNaCl: {'✅' if d['pynacl'] else '❌'} | "
+            f"davey: {'✅' if d['davey'] else '❌'} | "
+            f"opus: {'✅' if d['opus'] else '❌'}",
+        ]
+        if d["last_error"]:
+            lines.append(f"آخر خطأ صوت باللوق: `{d['last_error'][:200]}`")
+        text = "🩺 تشخيص الصوت الحقيقي:\n" + "\n".join(lines)
+        if d["connected"] and d["current"]:
+            restarted = await music_manager.restart_current(guild)
+            if restarted:
+                text += ("\n🔄 أعدت تشغيل الأغنية الحالية من مصدر "
+                         "جديد بصيغة ثانية — اسمع الحين وقول لي.")
+        elif not d["connected"]:
+            text += "\nقول «ادخل الفويس وشغل اغنية عشوائية» وأبدأ."
+        return text, None, None
 
     if req.action in ("skip", "stop", "pause", "resume", "leave",
                       "queue", "nowplaying", "volume"):
@@ -2809,6 +2998,11 @@ async def volume_cmd(interaction: discord.Interaction,
                      level: app_commands.Range[int, 0, 100]):
     await _voice_slash(interaction,
                        music_mod.VoiceRequest("volume", volume=level))
+
+
+@bot.tree.command(name="voicediag", description="تشخيص حالة الصوت والفويس الحقيقية")
+async def voicediag_cmd(interaction: discord.Interaction):
+    await _voice_slash(interaction, music_mod.VoiceRequest("diag"))
 
 
 @bot.tree.command(name="help", description="عرض أوامر Bloomy")
