@@ -246,7 +246,7 @@ class BloomyBrain:
         # 5.2: no queue. Up to MAX_CONCURRENT_CHATS members are answered
         # in parallel; beyond the cap the request fails gracefully at
         # once instead of waiting in line.
-        self.max_concurrent = max(1, Config.MAX_CONCURRENT_CHATS)
+        self.max_concurrent = max(1, min(Config.MAX_CONCURRENT_CHATS, 6))  # 5.5 hard cap
         self.in_flight = 0
         self.peak_in_flight = 0
         self.cooldown = UserCooldown(Config.USER_COOLDOWN_SECONDS)
@@ -577,12 +577,12 @@ Additional instructions:\n{custom_instructions or 'None'}""".strip()
                 raise
             except Exception as exc:
                 kind = classify_error(exc)
-                if kind not in ("transient", "quota") or attempt >= Config.AI_MAX_RETRIES:
+                if kind not in ("transient", "quota") or attempt >= min(Config.AI_MAX_RETRIES, 1):  # 5.5 hard cap
                     raise
                 attempt += 1
                 delay = _retry_after_seconds(exc)
                 if delay is None:
-                    delay = min(1.0 * (2 ** (attempt - 1)), 8.0)
+                    delay = min(3.0 * (2 ** (attempt - 1)), 20.0)  # 5.5 CPU guard
                     delay += random.uniform(0, 0.5)
                 logger.warning(
                     "AI %s error on %s/%s; retry %s in %.1fs",
