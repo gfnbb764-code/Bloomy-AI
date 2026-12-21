@@ -83,6 +83,7 @@ class Config:
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
     GEMINI_FALLBACK_MODELS = _env_list("GEMINI_FALLBACK_MODELS", [])
 
+
     # Optional: Groq (free, very fast, ~30 RPM / 1000 req/day / 200k tokens/day).
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
     GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
