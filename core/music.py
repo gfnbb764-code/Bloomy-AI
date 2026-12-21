@@ -44,11 +44,37 @@ except Exception:  # pragma: no cover
 _FFMPEG_PROBE_CACHE = {}
 
 
+def resolved_ffmpeg_path(ffmpeg_path="ffmpeg"):
+    """5.4: find a runnable ffmpeg anywhere sane: configured path,
+    PATH, imageio-ffmpeg's bundled binary (pip-installable, the fix
+    when the host ships none), or ./bin/ffmpeg inside the bot folder."""
+    import os
+    candidates = []
+    if ffmpeg_path and os.path.sep in str(ffmpeg_path):
+        candidates.append(str(ffmpeg_path))
+    found = shutil.which(ffmpeg_path or "ffmpeg")
+    if found:
+        candidates.append(found)
+    try:
+        import imageio_ffmpeg
+        candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        pass
+    candidates.append(os.path.join(os.getcwd(), "bin", "ffmpeg"))
+    candidates.append(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "bin", "ffmpeg"))
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
 def ffmpeg_probe(ffmpeg_path="ffmpeg"):
     """(found, version_line) — checked at startup, logged, cached."""
     if ffmpeg_path in _FFMPEG_PROBE_CACHE:
         return _FFMPEG_PROBE_CACHE[ffmpeg_path]
-    exe = shutil.which(ffmpeg_path)
+    exe = resolved_ffmpeg_path(ffmpeg_path)
     if not exe:
         result = (False, "")
     else:
@@ -89,7 +115,9 @@ def voice_available(ffmpeg_path="ffmpeg"):
     if not _DAVEY_OK:
         reasons.append("مكتبة davey مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
     if not ffmpeg_probe(ffmpeg_path)[0]:
-        reasons.append("برنامج ffmpeg مو موجود على الاستضافة")
+        reasons.append(
+            "برنامج ffmpeg مو موجود على الاستضافة (أضف "
+            "imageio-ffmpeg==0.6.0 إلى PY_PACKAGES باللوحة وأعد التشغيل)")
     return (not reasons), reasons
 
 
@@ -296,23 +324,86 @@ def _extract_sync(query, ydl_factory=None, format_override=""):
     return info
 
 
+def classify_extract_error(error_text):
+    """Plain-Arabic likely cause from a yt-dlp/ffmpeg error string."""
+    t = str(error_text or "").lower()
+    if "sign in to confirm" in t or "not a bot" in t or "bot" in t \
+            and "confirm" in t:
+        return ("يوتيوب حجب IP الاستضافة وطلب إثبات إنك مو بوت "
+                "(bot check) — ذا أشهر سبب على الاستضافات المجانية")
+    if "403" in t or "forbidden" in t:
+        return "المصدر رفض الطلب (403) — غالبًا حجب على IP الاستضافة"
+    if "ffmpeg" in t and ("not found" in t or "no such" in t):
+        return "ffmpeg مو موجود على الاستضافة"
+    if "unavailable" in t or "private" in t or "removed" in t:
+        return "الفيديو غير متاح/خاص/محذوف"
+    if "timed out" in t or "timeout" in t or "connection" in t:
+        return "انقطع الاتصال بالمصدر (مهلة/شبكة الاستضافة)"
+    if "opus" in t or "nacl" in t or "dave" in t:
+        return "مكتبة تشفير الصوت (opus/PyNaCl/davey) ناقصة أو فشلت"
+    return "سبب غير مؤكد — آخر خطأ باللوق يوضحه"
+
+
+# Last resolve failure, surfaced by diagnostics so Hamoud's screenshot
+# of «تشخيص الصوت» names the real cause instead of silence.
+LAST_RESOLVE_ERROR = {"query": "", "error": "", "cause": ""}
+
+
 async def resolve_track(query, requester="", ydl_factory=None,
                         format_override=""):
-    """Search text or URL -> Track with a direct stream URL (or None)."""
+    """Search text or URL -> Track with a direct stream URL (or None).
+
+    5.4 attempts, each logged: primary format -> alternate format ->
+    SoundCloud search (legal alternate source when YouTube blocks the
+    host IP). Every failure is classified into LAST_RESOLVE_ERROR."""
     if yt_dlp is None and ydl_factory is None:
         logger.error("resolve_track: yt-dlp is not installed")
+        LAST_RESOLVE_ERROR.update(
+            query=query, error="yt-dlp not installed",
+            cause="مكتبة yt-dlp مو مثبّتة على الاستضافة")
         return None
-    target = query if re.match(r"https?://", query or "") \
-        else f"ytsearch1:{query}"
-    try:
-        info = await asyncio.to_thread(
-            _extract_sync, target, ydl_factory, format_override)
-    except Exception as exc:
-        logger.exception("yt-dlp extract failed | query=%r error=%s",
-                         query, exc)
-        return None
+    is_url = bool(re.match(r"https?://", query or ""))
+    attempts = []
+    if is_url:
+        attempts.append((query, format_override))
+        if not format_override:
+            attempts.append((query, ALT_FORMAT))
+    else:
+        attempts.append((f"ytsearch1:{query}", format_override))
+        if not format_override:
+            attempts.append((f"ytsearch1:{query}", ALT_FORMAT))
+        attempts.append((f"scsearch1:{query}", ""))
+    info = None
+    last_exc = None
+    for i, (target, fmt) in enumerate(attempts, 1):
+        logger.info("resolve attempt %d/%d | target=%r format=%r",
+                    i, len(attempts), target[:80], fmt or "primary")
+        try:
+            info = await asyncio.to_thread(
+                _extract_sync, target, ydl_factory, fmt)
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "resolve attempt %d failed | target=%r error=%s",
+                i, target[:80], str(exc)[:300])
+            info = None
+            continue
+        if info and info.get("url"):
+            if i > 1:
+                logger.info("resolve succeeded on attempt %d | %r",
+                            i, info.get("title"))
+            break
+        logger.warning("resolve attempt %d: no stream url | %r",
+                       i, target[:80])
+        info = None
     if not info or not info.get("url"):
-        logger.warning("yt-dlp returned no stream url | query=%r", query)
+        err = str(last_exc) if last_exc else "no stream url returned"
+        LAST_RESOLVE_ERROR.update(
+            query=query, error=err[:300],
+            cause=classify_extract_error(err))
+        logger.error("resolve_track FAILED all attempts | query=%r "
+                     "cause=%s error=%s", query,
+                     LAST_RESOLVE_ERROR["cause"], err[:300])
         return None
     logger.info(
         "Track resolved | title=%r ext=%s acodec=%s abr=%s duration=%s",
@@ -344,6 +435,12 @@ class GuildPlayer:
     intentional_stop: bool = False
     retried_query: str = ""
     last_error: str = ""
+    stage_log: deque = field(default_factory=lambda: deque(maxlen=12))
+
+    def log_stage(self, text):
+        stamp = time.strftime("%H:%M:%S")
+        self.stage_log.append(f"{stamp} {text}")
+        logger.info("voice stage | guild=%s %s", self.guild_id, text)
 
     def enqueue(self, track, max_queue=50):
         if len(self.queue) >= max_queue:
@@ -374,9 +471,11 @@ class MusicManager:
         return self.players[guild_id]
 
     def _ffmpeg_source(self, track, volume):
+        exe = resolved_ffmpeg_path(self.ffmpeg_path) or self.ffmpeg_path
+        logger.info("ffmpeg source | exe=%s title=%r", exe, track.title)
         audio = discord.FFmpegPCMAudio(
             track.stream_url,
-            executable=self.ffmpeg_path,
+            executable=exe,
             before_options="-reconnect 1 -reconnect_streamed 1 "
                            "-reconnect_delay_max 5 -nostdin",
             options="-vn -ar 48000 -ac 2",
@@ -390,7 +489,32 @@ class MusicManager:
             if vc.channel.id != channel.id:
                 await vc.move_to(channel)
             return vc
-        return await channel.connect(timeout=20, reconnect=True)
+        if vc is not None:
+            # Stale/dead voice client left after a disconnect — the
+            # 5.3 «طلع من الفويس وبعدها كرش» state. Force-clean it.
+            logger.warning("join: stale voice_client, force cleanup")
+            try:
+                await vc.disconnect(force=True)
+            except Exception:
+                logger.exception("stale voice disconnect failed")
+            self.handle_disconnect(guild.id)
+        vc = await channel.connect(timeout=20, reconnect=True)
+        self.player(guild.id).log_stage(f"اتصل بقناة {channel.name}")
+        return vc
+
+    def handle_disconnect(self, guild_id):
+        """Bot left/was kicked from voice: drop ALL playback state so
+        the next message/command starts clean instead of touching a
+        dead voice_client, stale current track or pending idle task."""
+        player = self.players.get(guild_id)
+        if player is None:
+            return
+        self._cancel_idle(player)
+        player.current = None
+        player.queue.clear()
+        player.intentional_stop = True
+        player.started_at = 0.0
+        player.log_stage("انقطع الفويس — نظّفت حالة التشغيل")
 
     @staticmethod
     def pick_alone_channel(guild):
@@ -490,7 +614,20 @@ class MusicManager:
             except Exception:
                 logger.exception("Voice advance scheduling failed")
 
-        vc.play(source, after=_after)
+        player.log_stage(f"بدء تشغيل: {track.title[:60]}")
+        try:
+            vc.play(source, after=_after)
+        except Exception as exc:
+            # Already playing / disconnected mid-start: never crash.
+            logger.exception("vc.play failed | title=%r", track.title)
+            player.last_error = f"play: {exc}"
+            player.current = None
+            await self._notify(
+                player,
+                "⚠️ ما قدرت أبدأ التشغيل (الاتصال تغيّر فجأة)، "
+                "سجّلت الخطأ. جرّب مرة ثانية.")
+            self._schedule_idle(guild)
+            return
         if player.text_channel is not None:
             try:
                 await player.text_channel.send(
@@ -608,7 +745,32 @@ class MusicManager:
             "davey": _DAVEY_OK,
             "opus": opus_loaded(),
             "last_error": player.last_error,
+            "resolve_error": LAST_RESOLVE_ERROR["error"],
+            "resolve_cause": LAST_RESOLVE_ERROR["cause"],
+            "stages": list(player.stage_log)[-6:],
+            "likely_cause": self._likely_cause(player, vc, found),
         }
+
+    def _likely_cause(self, player, vc, ffmpeg_found):
+        if not ffmpeg_found:
+            return ("ffmpeg مو موجود على الاستضافة — أضف "
+                    "imageio-ffmpeg==0.6.0 إلى PY_PACKAGES وأعد التشغيل")
+        if yt_dlp is None:
+            return "yt-dlp مو مثبّتة — أضفها إلى PY_PACKAGES"
+        if not _NACL_OK or not _DAVEY_OK:
+            return "PyNaCl/davey ناقصة — أضفها إلى PY_PACKAGES"
+        if not opus_loaded():
+            return "مكتبة opus ما تحمّلت على الاستضافة"
+        if LAST_RESOLVE_ERROR["cause"]:
+            return LAST_RESOLVE_ERROR["cause"]
+        if vc and vc.is_connected() and vc.is_playing() \
+                and player.current:
+            return ("البوت يرسل صوتًا فعليًا الحين؛ إن ما سمعت شي "
+                    "تأكد إنك بنفس الروم وسماعاتك شغالة وصوت البوت "
+                    "مو مكتوم عندك")
+        if player.last_error:
+            return classify_extract_error(player.last_error)
+        return "ما فيه خطأ مسجل بعد — شغّل أغنية وارجع للتشخيص"
 
     def _schedule_idle(self, guild):
         player = self.player(guild.id)
@@ -719,6 +881,15 @@ def queue_embed(player):
 
 
 class MusicControls(discord.ui.View):
+    async def on_error(self, interaction, error, item):
+        logger.exception("MusicControls error", exc_info=error)
+        try:
+            await interaction.response.send_message(
+                "صار خطأ بسيط بأزرار الموسيقى، ما طاح البوت 🙏",
+                ephemeral=True)
+        except Exception:
+            pass
+
     def __init__(self, manager, guild_id):
         super().__init__(timeout=3600)
         self.manager = manager
@@ -730,6 +901,10 @@ class MusicControls(discord.ui.View):
     @discord.ui.button(label="⏸️ إيقاف مؤقت", style=discord.ButtonStyle.secondary)
     async def pause_btn(self, interaction, button):
         guild = self._guild(interaction)
+        if guild is None:
+            await interaction.response.send_message(
+                "الفويس بالسيرفرات بس 🙏", ephemeral=True)
+            return
         if self.manager.pause(guild):
             button.label = "▶️ أكمل"
         elif self.manager.resume(guild):
@@ -738,7 +913,8 @@ class MusicControls(discord.ui.View):
 
     @discord.ui.button(label="⏭️ التالية", style=discord.ButtonStyle.secondary)
     async def skip_btn(self, interaction, button):
-        skipped = self.manager.skip(self._guild(interaction))
+        guild = self._guild(interaction)
+        skipped = self.manager.skip(guild) if guild else False
         await interaction.response.send_message(
             "⏭️ تخطيتها" if skipped else "ما فيه شي يشتغل الحين",
             ephemeral=True)
@@ -762,5 +938,7 @@ class MusicControls(discord.ui.View):
 
     @discord.ui.button(label="⏹️ إيقاف", style=discord.ButtonStyle.danger)
     async def stop_btn(self, interaction, button):
-        await self.manager.stop(self._guild(interaction))
+        guild = self._guild(interaction)
+        if guild is not None:
+            await self.manager.stop(guild)
         await interaction.response.send_message("⏹️ وقفت كل شي", ephemeral=True)
