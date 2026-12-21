@@ -7,7 +7,10 @@ on the host. Everything degrades with a clear Arabic message when those
 are missing (e.g. some free hosts) instead of crashing the bot.
 """
 import asyncio
+import logging
 import random
+import subprocess
+import time
 import re
 import shutil
 from collections import deque
@@ -17,6 +20,8 @@ import discord
 
 from core.intent import normalize
 from core import ui as bui
+
+logger = logging.getLogger("BloomyAI.music")
 
 try:
     import yt_dlp
@@ -36,16 +41,54 @@ except Exception:  # pragma: no cover
     _DAVEY_OK = False
 
 
+_FFMPEG_PROBE_CACHE = {}
+
+
+def ffmpeg_probe(ffmpeg_path="ffmpeg"):
+    """(found, version_line) — checked at startup, logged, cached."""
+    if ffmpeg_path in _FFMPEG_PROBE_CACHE:
+        return _FFMPEG_PROBE_CACHE[ffmpeg_path]
+    exe = shutil.which(ffmpeg_path)
+    if not exe:
+        result = (False, "")
+    else:
+        try:
+            out = subprocess.run(
+                [exe, "-version"], capture_output=True, text=True,
+                timeout=5)
+            line = (out.stdout or out.stderr or "").splitlines()
+            result = (True, line[0].strip() if line else exe)
+        except Exception as exc:  # present but not runnable
+            logger.warning("ffmpeg probe failed | path=%s error=%s",
+                           exe, exc)
+            result = (False, "")
+    _FFMPEG_PROBE_CACHE[ffmpeg_path] = result
+    return result
+
+
+def opus_loaded():
+    try:
+        if discord.opus.is_loaded():
+            return True
+        import ctypes.util
+        lib = ctypes.util.find_library("opus")
+        if lib:
+            discord.opus.load_opus(lib)
+        return bool(discord.opus.is_loaded())
+    except Exception:
+        return False
+
+
 def voice_available(ffmpeg_path="ffmpeg"):
     """(ok, [Arabic reasons]) — checked at startup and before joining."""
     reasons = []
     if yt_dlp is None:
-        reasons.append("مكتبة yt-dlp مو مثبّتة (حدّث requirements.txt)")
+        reasons.append("مكتبة yt-dlp مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
     if not _NACL_OK:
-        reasons.append("مكتبة PyNaCl مو مثبّتة (حدّث requirements.txt)")
+        reasons.append("مكتبة PyNaCl مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
     if not _DAVEY_OK:
-        reasons.append("مكتبة davey مو مثبّتة (حدّث requirements.txt)")
-    if not shutil.which(ffmpeg_path):
+        reasons.append("مكتبة davey مو مثبّتة (حطها في PY_PACKAGES باللوحة)")
+    if not ffmpeg_probe(ffmpeg_path)[0]:
         reasons.append("برنامج ffmpeg مو موجود على الاستضافة")
     return (not reasons), reasons
 
@@ -105,7 +148,7 @@ class RandomPicker:
 @dataclass
 class VoiceRequest:
     action: str = ""      # join|join_random|play|play_random|leave|skip|
-    #                       stop|pause|resume|queue|nowplaying|volume
+    #                       stop|pause|resume|queue|nowplaying|volume|diag
     query: str = ""
     alone: bool = False
     volume: int = -1
@@ -132,10 +175,27 @@ _NOW_WORD = re.compile(r"وش الاغنيه ذي|وش يشتغل|وش مشغل|
 _VOLUME_WORD = re.compile(r"(الصوت|الفوليوم|volume)\s*(?:الى|ل|عند)?\s*(\d{1,3})")
 
 
+_DIAG_WORD = re.compile(
+    r"ماسمعت|ما اسمع|مافي صوت|ما فيه صوت|بدون صوت|الصوت ما|"
+    r"الموسيقى ما|ما اشتغلت|ماشتغل|تتكلم بالمايك|علامه انه يتكلم|"
+    r"تشخيص الصوت|حاله الصوت|وش حاله الفويس|voice diag|no sound|"
+    r"can'?t hear|not hearing"
+)
+
+
 def detect_voice_request(text):
     """Voice/music intent from natural Arabic/English, or None for chat."""
     t = normalize(text)
-    if not t or _NEGATIVE.search(t):
+    if not t:
+        return None
+    # «انت تتكلم بالمايك بس ماسمعتها وماسمعتك» — silent-voice report.
+    # Checked before negatives so «ما» phrasing still routes to diag.
+    if _DIAG_WORD.search(t) and (
+            _VOICE_WORD.search(t) or _SONG_WORD.search(t)
+            or "مايك" in t or "صوت" in t or "diag" in t
+            or "hear" in t or "sound" in t):
+        return VoiceRequest("diag")
+    if _NEGATIVE.search(t):
         return None
     # Never hijack reactions / server-admin phrasing («حط رياكشن», «حط سلو مود»).
     if "رياكشن" in t or "reaction" in t:
@@ -205,19 +265,30 @@ def _extract_query(t):
 
 # ---------------------------------------------------------------- resolver
 YTDL_OPTS = {
-    "format": "bestaudio/best",
+    # m4a/AAC first: ffmpeg decodes it everywhere; opus/webm second.
+    "format": "bestaudio[ext=m4a]/bestaudio[acodec!=none]/bestaudio/best",
     "quiet": True,
-    "no_warnings": True,
+    "no_warnings": False,
     "noplaylist": True,
     "default_search": "ytsearch1",
     "source_address": "0.0.0.0",
     "extract_flat": False,
+    "retries": 3,
+    "fragment_retries": 3,
+    "socket_timeout": 15,
+    "http_headers": {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/120.0 Safari/537.36"},
 }
+ALT_FORMAT = "bestaudio[ext=webm]/bestaudio/best"
 
 
-def _extract_sync(query, ydl_factory=None):
+def _extract_sync(query, ydl_factory=None, format_override=""):
     factory = ydl_factory or (lambda opts: yt_dlp.YoutubeDL(opts))
-    with factory(dict(YTDL_OPTS)) as ydl:
+    opts = dict(YTDL_OPTS)
+    if format_override:
+        opts["format"] = format_override
+    with factory(opts) as ydl:
         info = ydl.extract_info(query, download=False)
     if info and info.get("entries"):
         entries = [e for e in info["entries"] if e]
@@ -225,15 +296,28 @@ def _extract_sync(query, ydl_factory=None):
     return info
 
 
-async def resolve_track(query, requester="", ydl_factory=None):
+async def resolve_track(query, requester="", ydl_factory=None,
+                        format_override=""):
     """Search text or URL -> Track with a direct stream URL (or None)."""
     if yt_dlp is None and ydl_factory is None:
+        logger.error("resolve_track: yt-dlp is not installed")
         return None
     target = query if re.match(r"https?://", query or "") \
         else f"ytsearch1:{query}"
-    info = await asyncio.to_thread(_extract_sync, target, ydl_factory)
-    if not info or not info.get("url"):
+    try:
+        info = await asyncio.to_thread(
+            _extract_sync, target, ydl_factory, format_override)
+    except Exception as exc:
+        logger.exception("yt-dlp extract failed | query=%r error=%s",
+                         query, exc)
         return None
+    if not info or not info.get("url"):
+        logger.warning("yt-dlp returned no stream url | query=%r", query)
+        return None
+    logger.info(
+        "Track resolved | title=%r ext=%s acodec=%s abr=%s duration=%s",
+        info.get("title"), info.get("ext"), info.get("acodec"),
+        info.get("abr"), info.get("duration"))
     return Track(
         title=info.get("title") or query,
         stream_url=info["url"],
@@ -256,6 +340,10 @@ class GuildPlayer:
     idle_task: object = None
     picker: RandomPicker = field(default_factory=RandomPicker)
     last_random_query: str = ""
+    started_at: float = 0.0
+    intentional_stop: bool = False
+    retried_query: str = ""
+    last_error: str = ""
 
     def enqueue(self, track, max_queue=50):
         if len(self.queue) >= max_queue:
@@ -290,8 +378,8 @@ class MusicManager:
             track.stream_url,
             executable=self.ffmpeg_path,
             before_options="-reconnect 1 -reconnect_streamed 1 "
-                           "-reconnect_delay_max 5",
-            options="-vn",
+                           "-reconnect_delay_max 5 -nostdin",
+            options="-vn -ar 48000 -ac 2",
         )
         return discord.PCMVolumeTransformer(audio, volume=volume)
 
@@ -347,9 +435,44 @@ class MusicManager:
         player = self.player(guild.id)
         self._cancel_idle(player)
         player.current = track
-        source = self.source_factory(track, player.volume)
+        player.started_at = time.monotonic()
+        player.intentional_stop = False
+        volume = player.volume if player.volume > 0 else 0.5
+        if volume != player.volume:
+            logger.warning("Volume was 0; restored to 50%% for playback")
+            player.volume = volume
+        logger.info(
+            "Voice play start | guild=%s title=%r volume=%.2f ffmpeg=%s",
+            guild.id, track.title, volume,
+            ffmpeg_probe(self.ffmpeg_path)[0])
+        try:
+            source = self.source_factory(track, volume)
+        except Exception as exc:
+            logger.exception("Audio source creation failed | title=%r",
+                             track.title)
+            player.last_error = f"source: {exc}"
+            await self._notify(
+                player,
+                "⚠️ ما قدرت أجهّز مصدر الصوت للأغنية ذي، "
+                "سجّلت الخطأ باللوق. جرّب أغنية ثانية.")
+            player.current = None
+            self._schedule_idle(guild)
+            return
 
         def _after(error):
+            elapsed = time.monotonic() - player.started_at
+            if error is not None:
+                logger.error(
+                    "Voice playback error | guild=%s title=%r "
+                    "elapsed=%.1fs error=%r",
+                    guild.id, track.title, elapsed, error)
+                player.last_error = str(error)
+            else:
+                logger.info(
+                    "Voice track ended | guild=%s title=%r elapsed=%.1fs "
+                    "duration=%ss intentional=%s",
+                    guild.id, track.title, elapsed, track.duration,
+                    player.intentional_stop)
             # discord.py calls this from the audio thread; but if it ever
             # fires on the event-loop thread, schedule instead of blocking.
             try:
@@ -357,14 +480,15 @@ class MusicManager:
             except RuntimeError:
                 running = None
             if running is self.bot.loop:
-                running.create_task(self._advance(guild))
+                running.create_task(
+                    self._advance(guild, error, elapsed, track))
                 return
             fut = asyncio.run_coroutine_threadsafe(
-                self._advance(guild), self.bot.loop)
+                self._advance(guild, error, elapsed, track), self.bot.loop)
             try:
                 fut.result(timeout=30)
             except Exception:
-                pass
+                logger.exception("Voice advance scheduling failed")
 
         vc.play(source, after=_after)
         if player.text_channel is not None:
@@ -375,18 +499,116 @@ class MusicManager:
             except Exception:
                 pass
 
-    async def _advance(self, guild):
-        """Autoplay next queued track, else start the idle disconnect."""
+    async def _notify(self, player, text):
+        if player.text_channel is not None:
+            try:
+                await player.text_channel.send(text)
+            except Exception:
+                logger.exception("Voice notify send failed")
+
+    async def _advance(self, guild, error=None, elapsed=0.0, track=None):
+        """Autoplay next queued track, else start the idle disconnect.
+
+        A track that ends within seconds (or errors) while its real
+        duration is long means the stream produced no audible audio —
+        the 2026-12-21 «يتكلم بالمايك بس ما نسمع» failure. Retry once
+        with a fresh resolve + alternate format, then say so honestly
+        instead of silently looping/claiming playback.
+        """
         player = self.player(guild.id)
         vc = guild.voice_client
+        failed_early = bool(
+            track is not None and not player.intentional_stop
+            and (error is not None
+                 or (elapsed < 8 and (track.duration or 0) > 20)))
         player.current = None
         if vc is None or not vc.is_connected():
             player.queue.clear()
             return
+        if failed_early and track.query \
+                and player.retried_query != track.query:
+            player.retried_query = track.query
+            logger.warning(
+                "Track failed early; retrying with alt format | "
+                "query=%r elapsed=%.1fs", track.query, elapsed)
+            await self._notify(
+                player,
+                "⚠️ الأغنية وقفت بسرعة وما طلع صوت، أعيد استخراجها "
+                "بصيغة ثانية وأشغّلها من جديد…")
+            retry = await self.resolver(
+                track.query, requester=track.requester,
+                format_override=ALT_FORMAT) \
+                if self._resolver_accepts_format() else None
+            if retry is not None:
+                await self._start(guild, vc, retry)
+                return
+            player.last_error = player.last_error or "early end + retry failed"
+            await self._notify(
+                player,
+                "❌ ما اشتغل الصوت حتى بعد إعادة المحاولة. اكتب "
+                "«تشخيص الصوت» وأعطيك الحالة الحقيقية، وجرّب أغنية ثانية.")
+        elif failed_early:
+            await self._notify(
+                player,
+                "❌ وقف الصوت مرة ثانية بسرعة. اكتب «تشخيص الصوت» "
+                "وأعطيك الحالة الحقيقية من اللوق.")
         if player.queue:
             await self._start(guild, vc, player.queue.popleft())
         else:
             self._schedule_idle(guild)
+
+    def _resolver_accepts_format(self):
+        try:
+            import inspect
+            return "format_override" in inspect.signature(
+                self.resolver).parameters
+        except (TypeError, ValueError):
+            return False
+
+    async def restart_current(self, guild):
+        """Re-resolve + replay current track (silent-voice repair)."""
+        player = self.player(guild.id)
+        vc = guild.voice_client
+        track = player.current
+        if not track or not vc or not vc.is_connected():
+            return False
+        player.intentional_stop = True
+        if vc.is_playing() or vc.is_paused():
+            vc.stop()
+            await asyncio.sleep(0.3)
+        retry = None
+        if track.query and self._resolver_accepts_format():
+            retry = await self.resolver(
+                track.query, requester=track.requester,
+                format_override=ALT_FORMAT)
+        await self._start(guild, vc, retry or track)
+        return True
+
+    def diagnostics(self, guild):
+        """Real voice state for «تشخيص الصوت» — no invented values."""
+        player = self.player(guild.id)
+        vc = guild.voice_client if guild else None
+        found, version = ffmpeg_probe(self.ffmpeg_path)
+        elapsed = (time.monotonic() - player.started_at
+                   if player.current and player.started_at else 0)
+        return {
+            "connected": bool(vc and vc.is_connected()),
+            "channel": getattr(getattr(vc, "channel", None), "name", ""),
+            "playing": bool(vc and vc.is_playing()),
+            "paused": bool(vc and vc.is_paused()),
+            "current": player.current.title if player.current else "",
+            "elapsed": int(elapsed),
+            "duration": player.current.duration if player.current else 0,
+            "volume": int(player.volume * 100),
+            "queue": len(player.queue),
+            "ffmpeg_found": found,
+            "ffmpeg_version": version,
+            "yt_dlp": yt_dlp is not None,
+            "pynacl": _NACL_OK,
+            "davey": _DAVEY_OK,
+            "opus": opus_loaded(),
+            "last_error": player.last_error,
+        }
 
     def _schedule_idle(self, guild):
         player = self.player(guild.id)
@@ -420,6 +642,7 @@ class MusicManager:
     def skip(self, guild):
         vc = guild.voice_client
         if vc and (vc.is_playing() or vc.is_paused()):
+            self.player(guild.id).intentional_stop = True
             vc.stop()  # after-callback advances the queue
             return True
         return False
@@ -427,6 +650,7 @@ class MusicManager:
     async def stop(self, guild):
         player = self.player(guild.id)
         player.queue.clear()
+        player.intentional_stop = True
         player.current = None
         vc = guild.voice_client
         if vc and (vc.is_playing() or vc.is_paused()):
@@ -436,6 +660,7 @@ class MusicManager:
     async def leave(self, guild):
         player = self.player(guild.id)
         player.queue.clear()
+        player.intentional_stop = True
         player.current = None
         self._cancel_idle(player)
         vc = guild.voice_client
