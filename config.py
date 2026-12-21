@@ -93,7 +93,7 @@ class Config:
     )
 
     AI_TIMEOUT_SECONDS = _env_int("AI_TIMEOUT_SECONDS", CF_TIMEOUT_SECONDS)
-    AI_MAX_RETRIES = _env_int("AI_MAX_RETRIES", 2)
+    AI_MAX_RETRIES = _env_int("AI_MAX_RETRIES", 1)  # 5.5 CPU guard
 
     # Natural requests in normal chat (no slash command needed):
     # «سو صورة قطة» -> FLUX image, «وش آخر أخبار اليوم؟» -> web search.
@@ -141,9 +141,9 @@ class Config:
 
     # --- 5.1 voice music --------------------------------------------------
     MUSIC_ENABLED = _env_bool("MUSIC_ENABLED", True)
-    MUSIC_IDLE_SECONDS = _env_int("MUSIC_IDLE_SECONDS", 180)
+    MUSIC_IDLE_SECONDS = _env_int("MUSIC_IDLE_SECONDS", 60)  # 5.5: leave voice fast when idle
     MUSIC_DEFAULT_VOLUME = _env_int("MUSIC_DEFAULT_VOLUME", 50)  # percent
-    MUSIC_MAX_QUEUE = _env_int("MUSIC_MAX_QUEUE", 50)
+    MUSIC_MAX_QUEUE = _env_int("MUSIC_MAX_QUEUE", 20)  # 5.5 CPU guard
     FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg").strip() or "ffmpeg"
 
     BOT_NAME = os.getenv("BOT_NAME", "Bloomy AI").strip()
@@ -160,9 +160,9 @@ class Config:
     # concurrently; this is only a high global safety cap. Overflow is
     # answered gracefully (try again), never parked in a long queue.
     # (MAX_CONCURRENT_AI_REQUESTS / MAX_QUEUED_PER_CHANNEL are retired.)
-    MAX_CONCURRENT_CHATS = _env_int("MAX_CONCURRENT_CHATS", 20)
+    MAX_CONCURRENT_CHATS = _env_int("MAX_CONCURRENT_CHATS", 6)  # 5.5 CPU guard (was 20)
     # Fairness: one member cannot hog every slot.
-    MAX_INFLIGHT_PER_USER = _env_int("MAX_INFLIGHT_PER_USER", 3)
+    MAX_INFLIGHT_PER_USER = _env_int("MAX_INFLIGHT_PER_USER", 2)  # 5.5 CPU guard
     # Short per-user anti-spam cooldown only (not a queue).
     USER_COOLDOWN_SECONDS = _env_float("USER_COOLDOWN_SECONDS", 1)
     MAX_IMAGE_BYTES = 8 * 1024 * 1024
